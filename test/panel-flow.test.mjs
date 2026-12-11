@@ -131,8 +131,9 @@ async function panel(initialOverrides = {}) {
   let sequence = 0;
   const setInterval = (callback, delay) => { timers.set(++sequence, { callback, delay }); return sequence; };
   const clearInterval = id => timers.delete(id);
-  const setTimeout = () => ++sequence;
-  const clearTimeout = () => {};
+  const timeouts = new Map();
+  const setTimeout = (callback, delay) => { timeouts.set(++sequence, { callback, delay }); return sequence; };
+  const clearTimeout = id => timeouts.delete(id);
   const source = (await fs.readFile(new URL('../panel/app.js', import.meta.url), 'utf8')).replace(/^import .*?;\s*/, '');
   const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
   await new AsyncFunction(
@@ -145,8 +146,8 @@ async function panel(initialOverrides = {}) {
   );
   await new Promise(resolve => setImmediate(resolve));
   return {
-    get, state, timers, requests,
-    failState() { stateFails = true; },
+    get, state, timers, timeouts, requests,
+    failState(fail = true) { stateFails = fail; },
     delayNextState() { delayedState = true; },
     resolveState() { stateResolve(); },
     delayLoginStatus() { delayedStatus = true; },
@@ -199,6 +200,8 @@ test('the unified sync button queues catch-up and the remote check stays indepen
   await withReceipt.get('check-context').onclick();
   assert.equal(withReceipt.get('sync-status').textContent, '待追平');
   assert.match(withReceipt.get('notice-text').textContent, /仅核对旧回执/);
+  withReceipt.get('notice-close').onclick();
+  assert.match(withReceipt.get('context-check-hint').textContent, /已确认旧快照回执/);
 });
 test('full initialization requires modal confirmation and applies only to the displayed mapping', async () => {
   const page = await panel({ mapping: { ...mapped(), syncVersion: 3, syncedMessageCount: 324 } });
@@ -696,4 +699,33 @@ test('real panel/format.mjs and panel/app.js compile cleanly as classic /bundle.
     app.replace(/^import .*?;\s*/, '') + '\n})();\n';
   assert.ok(!/\b(?:import|export)\s/.test(source), 'bundled classic script must not contain import/export');
   new Function(source);
+});
+
+
+test('manual feedback expires, pauses for interaction and coalesces repeated checks', async () => {
+  const page = await panel();
+  const toast = page.get('notice');
+  await page.get('check-updates').onclick();
+  await page.get('check-updates').onclick();
+  assert.equal(toast.hidden, false);
+  assert.deepEqual([...page.timeouts.values()].map(t => t.delay), [3000]);
+  toast.listeners.pointerenter();
+  toast.listeners.focusin();
+  toast.listeners.pointerleave();
+  assert.equal(page.timeouts.size, 0);
+  toast.listeners.focusout();
+  [...page.timeouts.values()][0].callback();
+  assert.equal(toast.hidden, true);
+});
+
+test('poll failures stay on the channel card and clear on recovery', async () => {
+  const page = await panel();
+  const poll = [...page.timers.values()].find(timer => timer.delay === 3000).callback;
+  page.failState();
+  await poll(); await poll();
+  assert.equal(page.get('connection-error').hidden, false);
+  assert.equal(page.timeouts.size, 0);
+  page.failState(false);
+  await poll();
+  assert.equal(page.get('connection-error').hidden, true);
 });

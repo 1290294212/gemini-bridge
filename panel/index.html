@@ -16,7 +16,7 @@
         <img class="mark" src="/logo.svg" alt="" width="26" height="26" aria-hidden="true">
         <div class="brand-title">
           <h1>Gemini Bridge for Antigravity</h1>
-          <span class="badge">v1.4.3</span>
+          <span class="badge">v1.4.4</span>
           <button id="check-updates" class="subtle" type="button">检查更新</button>
           <a id="download-update" hidden target="_blank" rel="noopener noreferrer">下载更新</a>
         </div>
@@ -37,6 +37,7 @@
         <span id="takeover-text">Gemini 接管会话中</span>
       </div>
       <p id="mode-help" class="muted">读取插件的实际状态。</p>
+      <p id="connection-error" class="error" role="status" hidden></p>
       <div class="status-strip">
         <span class="status-group">
           <span id="host-dot" class="dot" aria-hidden="true"></span>
@@ -246,6 +247,7 @@
     <form id="edit-form">
       <h2 id="edit-title">修改账号备注</h2>
       <label for="edit-note">备注</label>
+      <p id="edit-error" class="error" role="alert" hidden></p>
       <input id="edit-note" maxlength="500" placeholder="输入便于区分的备注">
       <div class="actions">
         <button class="primary" type="submit">保存</button>
@@ -256,6 +258,7 @@
 
   <dialog id="remove-dialog" aria-labelledby="remove-title">
     <h2 id="remove-title">移除本机账号</h2>
+    <p id="remove-error" class="error" role="alert" hidden></p>
     <p id="remove-account-label" class="remove-target"></p>
     <p class="muted">将删除本机授权和对应会话绑定，其他 Google 登录不受影响。</p>
     <div class="actions">

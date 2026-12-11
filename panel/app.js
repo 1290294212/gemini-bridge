@@ -24,10 +24,26 @@ const accountById = id => state?.accounts.find(account => account.id === id);
 const modelName = id => state?.models.find(model => model.id === id)?.name || id || 'Gemini';
 const codeOf = error => error?.code || 'INTERNAL_ERROR';
 
+let lastContextCheck;
+function checkKey(mapping) {
+  return JSON.stringify([mapping?.accountId, mapping?.conversationId, mapping?.geminiConversationId, mapping?.syncVersion, mapping?.lastSyncedAt, mapping?.contextCheckKind]);
+}
+
+let noticeTimer, noticeHovered = false, noticeFocused = false;
+function scheduleNotice() {
+  clearTimeout(noticeTimer);
+  const toast = $('notice');
+  if (!toast.hidden && !noticeHovered && !noticeFocused) {
+    noticeTimer = setTimeout(() => notice(''), toast.dataset.tone === 'error' ? 6000 : 3000);
+  }
+}
 function notice(message, error = false) {
-  $('notice-text').textContent = message;
+  if ($('notice-text').textContent !== message) $('notice-text').textContent = message;
+  $('notice').dataset.tone = error ? 'error' : 'info';
   $('notice').classList.toggle('error', error);
   $('notice').hidden = !message;
+  if (!message) noticeHovered = noticeFocused = false;
+  scheduleNotice();
 }
 
 async function checkUpdates(force = false) {
@@ -74,8 +90,9 @@ async function api(route, body = {}) {
   return value;
 }
 
-async function action(callback, message) {
+async function action(callback, message, dialogId) {
   if (working) return;
+  if (dialogId) $(`${dialogId}-error`).hidden = true;
   working = true; renderButtons();
   try {
     const result = await callback();
@@ -85,7 +102,11 @@ async function action(callback, message) {
   } catch (error) {
     const code = codeOf(error);
     const cause = code === 'CONTEXT_CHECK_FAILED' && error.causeCode ? ' ' + humanError(error.causeCode) : '';
-    notice(humanError(code) + cause, true);
+    const detail = humanError(code) + cause;
+    if (dialogId && $(`${dialogId}-dialog`).open) {
+      $(`${dialogId}-error`).textContent = detail;
+      $(`${dialogId}-error`).hidden = false;
+    } else notice(detail, true);
   }
   finally { working = false; renderButtons(); }
 }
@@ -453,6 +474,7 @@ function renderButtons() {
     ? '当前映射无法进行远端检查。'
     : mapping.contextCheckKind === 'receipt' ? '发送短查询核对旧回执。补齐最新历史需在原对话继续发送。'
     : '发送短查询检查原会话能否续接。旧映射没有回执，无法核对历史内容。';
+  if (showCheck && lastContextCheck?.key === checkKey(mapping)) $('context-check-hint').textContent = lastContextCheck.detail;
   $('initialize-context').hidden = !['mapped', 'blocked', 'busy'].includes(mapping?.status);
   $('initialize-context').disabled = !canResetMapping() || mapping?.initializePending === true;
   $('retry').hidden = !state.lastError || state.lastError.notSent === true
@@ -727,6 +749,7 @@ function renderAccounts() {
       rowButton('修改备注', () => {
         editAccountId = account.id;
         $('edit-note').value = account.note || '';
+        $('edit-error').hidden = true;
         $('edit-dialog').showModal();
         $('edit-note').focus();
       }),
@@ -735,6 +758,7 @@ function renderAccounts() {
       rowButton('移除账号', () => {
         removeAccountId = account.id;
         $('remove-account-label').textContent = displayName + ' · ' + account.email;
+        $('remove-error').hidden = true;
         $('remove-dialog').showModal();
       }),
     );
@@ -774,6 +798,7 @@ async function load() {
   try {
     const value = await api('/api/state', { conversationId });
     if (epoch !== loadEpoch) return;
+    $('connection-error').hidden = true;
     state = value;
     renderState();
   } catch (error) {
@@ -792,7 +817,10 @@ async function load() {
       renderBanners();
       renderButtons();
     }
-    notice(humanError(codeOf(error)), true);
+    const connection = $('connection-error');
+    const message = '面板连接异常。' + humanError(codeOf(error));
+    if (connection.textContent !== message) connection.textContent = message;
+    connection.hidden = false;
   }
 }
 
@@ -813,6 +841,12 @@ for (const [index, name] of tabNames.entries()) {
 }
 switchTab('session');
 $('go-add-account').onclick = () => { switchTab('accounts'); openLogin(); };
+for (const [event, active] of [['pointerenter', true], ['pointerleave', false]]) {
+  $('notice').addEventListener(event, () => { noticeHovered = active; scheduleNotice(); });
+}
+for (const [event, active] of [['focusin', true], ['focusout', false]]) {
+  $('notice').addEventListener(event, () => { noticeFocused = active; scheduleNotice(); });
+}
 $('notice-close').onclick = () => notice('');
 
 $('selection-form').onsubmit = event => {
@@ -875,8 +909,12 @@ $('check-context').onclick = () => {
   if (!canResetMapping() || !mapping?.canCheckContext) return;
   const { accountId, conversationId, model, thinking, geminiConversationId } = mapping;
   return action(async () => {
+    lastContextCheck = null;
     try { await api('/api/mapping/check', { accountId, conversationId, model, thinking, geminiConversationId }); }
     catch (error) { await load(); throw error; }
+    lastContextCheck = { key: checkKey(mapping), detail: mapping.contextCheckKind === 'receipt'
+      ? '最近检查已确认旧快照回执。下次发送时仍按同步进度补齐历史。'
+      : '最近检查已确认原会话可续接。旧映射没有回执，历史内容未核对。' };
   },
     mapping.contextCheckKind === 'receipt'
       ? '远端已确认旧快照。此次仅核对旧回执，同步进度和已安排的操作保持原样。'
@@ -992,7 +1030,7 @@ async function checkLogin() {
       $('login-dialog').close(); lastAccountsKey = '';
       await load();
       await fetchInitialQuotas();
-      notice('账号已添加，授权网页现在可以关闭。');
+      notice($('login-form').dataset.replaceAccountId ? '账号已重新授权。' : '账号已添加，授权网页现在可以关闭。');
     } else if (!['pending', 'processing'].includes(result.status)) {
       clearLoginUi();
       $('login-status').textContent = result.status === 'cancelled' ? '授权已取消。' : humanError(result.errorCode);
@@ -1036,7 +1074,7 @@ $('edit-form').onsubmit = event => {
   action(async () => {
     await api('/api/account/rename', { accountId: editAccountId, note: $('edit-note').value });
     $('edit-dialog').close(); lastAccountsKey = '';
-  }, '备注已保存。');
+  }, '备注已保存。', 'edit');
 };
 $('cancel-edit').onclick = () => $('edit-dialog').close();
 $('cancel-remove').onclick = () => $('remove-dialog').close();
@@ -1045,7 +1083,7 @@ $('confirm-remove').onclick = () => action(async () => {
   initialQuotaRequested.delete(removeAccountId);
   $('remove-dialog').close();
   lastAccountsKey = ''; editingSelection = false;
-}, '本机账号已移除。');
+}, '本机账号已移除。', 'remove');
 
 const networkLabels = { good: '正常', slow: '延迟偏高', high: '高延迟', timeout: '超时', offline: '不可达' };
 const networkServices = {

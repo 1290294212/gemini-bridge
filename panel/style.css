@@ -412,12 +412,20 @@ p {
 }
 
 .notice {
+  position: fixed;
+  z-index: 10;
+  bottom: max(14px, env(safe-area-inset-bottom));
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: calc(100% - 24px);
+  box-sizing: border-box;
+  box-shadow: 0 4px 18px #0003;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   padding: 8px 11px;
-  margin-bottom: 9px;
   border-radius: var(--radius-inset);
   border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--line));
   background: color-mix(in srgb, var(--accent) 8%, var(--surface-card));
