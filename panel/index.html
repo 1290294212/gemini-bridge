@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Gemini Bridge</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/preload.js"></script>
+  <script defer src="/bundle.js"></script>
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="mark" aria-hidden="true">✦</span>
+        <div class="brand-title">
+          <h1>Gemini Bridge</h1>
+          <span class="badge">v1.0.1</span>
+        </div>
+      </div>
+      <span id="session-id" class="session-pill" title="当前会话 ID"></span>
+    </header>
+
+    <section id="channel-card" class="card channel-card" aria-labelledby="mode-title">
+      <div class="channel-head">
+        <div class="channel-copy">
+          <span class="eyebrow">当前通道</span>
+          <h2 id="mode-title">正在连接…</h2>
+        </div>
+        <button id="mode-toggle" class="switch" type="button" role="switch" aria-checked="false" aria-label="Gemini 接管总开关" disabled><span></span></button>
+      </div>
+      <div id="takeover-indicator" class="takeover-pill" hidden>
+        <span class="pulse-dot" aria-hidden="true"></span>
+        <span id="takeover-text">Gemini 接管会话中</span>
+      </div>
+      <p id="mode-help" class="muted">读取插件的实际状态。</p>
+      <div class="status-strip">
+        <span class="status-group">
+          <span id="host-dot" class="dot" aria-hidden="true"></span>
+          <span id="host-status">正在核对会话状态</span>
+        </span>
+        <span id="header-binding-pill" class="binding-pill">尚未配置</span>
+      </div>
+    </section>
+
+    <section id="circuit-banner" class="banner banner-danger" role="alert" hidden>
+      <div class="banner-body">
+        <strong class="banner-title">上次请求已停止</strong>
+        <p id="circuit-message" class="banner-text"></p>
+      </div>
+      <div class="banner-actions">
+        <button id="retry" class="primary" type="button" hidden>允许重试</button>
+      </div>
+    </section>
+
+    <section id="busy-banner" class="banner banner-warn" role="status" hidden>
+      <div class="banner-body">
+        <strong class="banner-title">当前会话受锁</strong>
+        <p id="busy-message" class="banner-text"></p>
+      </div>
+      <div class="banner-actions">
+        <button id="cancel" type="button" hidden>取消当前回合</button>
+      </div>
+    </section>
+
+    <div id="notice" class="notice" role="status" aria-live="polite" hidden>
+      <span id="notice-text" class="notice-text"></span>
+      <button id="notice-close" class="icon-btn" type="button" aria-label="关闭提示">×</button>
+    </div>
+
+    <div class="tabs" role="tablist" aria-label="功能分区">
+      <button id="tab-accounts" class="tab active" role="tab" aria-selected="true" aria-controls="panel-accounts" tabindex="0" type="button">
+        <span>账号与额度</span>
+        <span id="accounts-count" class="count-pill">0</span>
+        <span id="accounts-alert-dot" class="alert-dot" hidden aria-label="有账号需重新授权"></span>
+      </button>
+      <button id="tab-session" class="tab" role="tab" aria-selected="false" aria-controls="panel-session" tabindex="-1" type="button">接管配置</button>
+    </div>
+
+    <div id="panel-accounts" class="tab-panel" role="tabpanel" aria-labelledby="tab-accounts">
+      <section class="card" aria-labelledby="accounts-title">
+        <div class="section-heading">
+          <h2 id="accounts-title">Gemini 账号与额度</h2>
+          <button id="add-account" class="subtle" type="button">＋ 添加账号</button>
+        </div>
+        <div id="accounts-list" class="accounts-list">
+          <p class="muted">尚未添加账号。</p>
+        </div>
+        <p class="hint">显示 Gemini 官方已用比例；窗口刷新不保证额度立即回满；刷新额度不会切换接管账号。</p>
+      </section>
+    </div>
+
+    <div id="panel-session" class="tab-panel" role="tabpanel" aria-labelledby="tab-session" hidden>
+      <section class="card" aria-labelledby="selection-title">
+        <div class="section-heading">
+          <h2 id="selection-title">全局接管配置</h2>
+          <div class="badge-group">
+            <span id="dirty-badge" class="badge badge-warn" hidden>未保存</span>
+            <span id="binding-status" class="badge">尚未配置</span>
+          </div>
+        </div>
+        <p id="current-binding" class="binding-summary">选择要用于接管对话的 Gemini 账号、模型与思考档位。</p>
+        <form id="selection-form">
+          <div class="field-head">
+            <label for="execution-account">接管账号</label>
+            <button id="go-add-account" class="link-btn" type="button" hidden>前往添加账号 →</button>
+          </div>
+          <select id="execution-account" required>
+            <option value="">请先添加账号</option>
+          </select>
+          <div class="fields">
+            <div>
+              <label for="model">Gemini 模型</label>
+              <select id="model" required></select>
+            </div>
+            <div>
+              <label for="thinking">思考档位</label>
+              <select id="thinking">
+                <option value="1">标准</option>
+                <option value="2">深入</option>
+              </select>
+            </div>
+          </div>
+          <div class="actions">
+            <button id="apply-selection" class="primary" type="submit" disabled>保存配置</button>
+          </div>
+        </form>
+        <p class="hint">保存并开启总开关后，后续所有新建与已有对话都将自动由 Gemini 接管。</p>
+      </section>
+
+      <section class="card activity-card" aria-labelledby="activity-title">
+        <div class="section-heading">
+          <h2 id="activity-title">最近响应</h2>
+          <span id="activity-origin" class="badge">尚无请求</span>
+        </div>
+        <p id="activity" class="muted">开启后，继续在 Antigravity 原聊天框发送消息。</p>
+      </section>
+    </div>
+
+    <footer>授权完成后可关闭浏览器。日常使用无需 Gemini 网页或 App。</footer>
+  </main>
+
+  <dialog id="login-dialog" aria-labelledby="login-title">
+    <form id="login-form">
+      <div class="section-heading">
+        <h2 id="login-title">添加 Gemini 账号</h2>
+        <button id="close-login" class="icon-btn" type="button" aria-label="关闭授权窗口">×</button>
+      </div>
+      <p class="muted">第 1 步：通过 Google 账号登录，授权仅保存在本机。</p>
+      <label for="login-email">Google 邮箱 <span class="optional">可选</span></label>
+      <input id="login-email" type="email" autocomplete="email" placeholder="用于预选登录账号">
+      <label for="login-note">账号备注 <span class="optional">可选</span></label>
+      <input id="login-note" maxlength="500" placeholder="例如：我的日常账号">
+      <p id="oauth-explanation" class="hint">请求基础身份、Gemini、Assistant 和客户端连接权限。使用兼容的公开桌面 OAuth 客户端，此插件由社区开发。</p>
+      <button id="start-login" class="primary full" type="submit">生成 Google 授权链接</button>
+    </form>
+    <div id="login-progress" class="login-progress" hidden>
+      <p class="muted">第 2 步：在浏览器完成授权后返回此处自动完成。</p>
+      <div class="login-link-actions">
+        <a id="open-login" class="button primary" target="_blank" rel="noopener noreferrer">在浏览器中授权</a>
+        <button id="copy-login-url" type="button">复制链接</button>
+      </div>
+      <p id="login-status" role="status" aria-live="polite" class="status-feedback">等待在浏览器完成授权…</p>
+      <p id="login-expires" class="hint" hidden></p>
+      <details>
+        <summary>无法自动回跳？手动提交回调地址</summary>
+        <label for="callback-url">完整 localhost 回调地址</label>
+        <input id="callback-url" type="url" autocomplete="off" spellcheck="false" placeholder="http://localhost:…/?code=…&state=…">
+        <button id="submit-callback" type="button">确认回调</button>
+      </details>
+      <button id="cancel-login" class="subtle full" type="button">取消本次授权</button>
+    </div>
+    <p id="login-error" class="error" role="alert" hidden></p>
+  </dialog>
+
+  <dialog id="edit-dialog" aria-labelledby="edit-title">
+    <form id="edit-form">
+      <h2 id="edit-title">修改账号备注</h2>
+      <label for="edit-note">备注</label>
+      <input id="edit-note" maxlength="500" placeholder="输入便于区分的备注">
+      <div class="actions">
+        <button class="primary" type="submit">保存</button>
+        <button id="cancel-edit" type="button">取消</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="remove-dialog" aria-labelledby="remove-title">
+    <h2 id="remove-title">移除本机账号</h2>
+    <p id="remove-account-label" class="remove-target"></p>
+    <p class="muted">将删除本机授权和对应会话绑定，其他 Google 登录不受影响。</p>
+    <div class="actions">
+      <button id="confirm-remove" class="danger" type="button">移除账号</button>
+      <button id="cancel-remove" type="button">取消</button>
+    </div>
+  </dialog>
+</body>
+</html>

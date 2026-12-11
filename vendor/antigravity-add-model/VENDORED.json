@@ -1,0 +1,11 @@
+{
+  "repository": "https://github.com/vahapogut/antigravity-add-model",
+  "revision": "c59435e8f7c72eb7c2672f12f773005bdc514b96",
+  "files": [
+    "dist/proxy/loopbackSecurity.js",
+    "dist/proxy/shared.js",
+    "dist/proxy/translators/images.js",
+    "dist/proxy/translators/openai.js",
+    "dist/proxy/translators/utils.js"
+  ]
+}

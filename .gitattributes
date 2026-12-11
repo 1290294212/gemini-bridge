@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.zip binary
+# Preserve whitespace in the fixed upstream runtime copies.
+vendor/** -whitespace

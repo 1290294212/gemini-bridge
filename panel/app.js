@@ -1,0 +1,633 @@
+import { quotaView, countdown, humanError, tierLabel, loginExpiryText } from './format.mjs';
+
+const $ = id => document.getElementById(id);
+const conversationId = window.sidecar?.conversationId || null;
+let state, working = false, editingSelection = false, initialized = false, bindingRevision = '';
+let pendingEnable = false;
+let lastAccountsKey = '', login = null, editAccountId = '', removeAccountId = '';
+let localPoll, loginPoll, copyTimer;
+let loginEpoch = 0;
+let activeTab = 'accounts';
+const initialQuotaRequested = new Set();
+const refreshingAccounts = new Set();
+
+const date = value => Number.isFinite(Date.parse(value))
+  ? new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' }).format(new Date(value)) : '未知';
+const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+const name = account => account?.note || account?.name || account?.email || '未选择账号';
+const accountById = id => state?.accounts.find(account => account.id === id);
+const modelName = id => state?.models.find(model => model.id === id)?.name || id || 'Gemini';
+const codeOf = error => error?.code || 'INTERNAL_ERROR';
+
+function notice(message, error = false) {
+  $('notice-text').textContent = message;
+  $('notice').classList.toggle('error', error);
+  $('notice').hidden = !message;
+}
+
+function switchTab(tab) {
+  activeTab = tab === 'accounts' ? 'accounts' : 'session';
+  const isSession = activeTab === 'session';
+  $('tab-session').classList.toggle('active', isSession);
+  $('tab-accounts').classList.toggle('active', !isSession);
+  $('tab-session').setAttribute('aria-selected', String(isSession));
+  $('tab-accounts').setAttribute('aria-selected', String(!isSession));
+  $('tab-session').setAttribute('tabindex', isSession ? '0' : '-1');
+  $('tab-accounts').setAttribute('tabindex', !isSession ? '0' : '-1');
+  $('panel-session').hidden = !isSession;
+  $('panel-accounts').hidden = isSession;
+}
+
+async function api(route, body = {}) {
+  if (!window.sidecar?.fetch) throw Object.assign(new Error('Panel connection required'), { code: 'UNAUTHORIZED' });
+  const response = await window.sidecar.fetch(route, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+  let value;
+  try { value = await response.json(); } catch { throw Object.assign(new Error(), { code: 'INTERNAL_ERROR' }); }
+  if (!response.ok) throw Object.assign(new Error(), { code: value?.error?.code || 'INTERNAL_ERROR' });
+  return value;
+}
+
+async function action(callback, message) {
+  if (working) return;
+  working = true; renderButtons();
+  try {
+    await callback();
+    if (message) notice(message);
+    await load();
+  } catch (error) { notice(humanError(codeOf(error)), true); }
+  finally { working = false; renderButtons(); }
+}
+
+function option(select, value, label) {
+  const element = document.createElement('option');
+  element.value = value; element.textContent = label; select.append(element);
+}
+
+function activeBinding() {
+  return state?.binding || state?.defaultBinding || null;
+}
+
+function isSelectionDirty() {
+  if (!state) return false;
+  const saved = activeBinding();
+  const current = selected();
+  if (!saved) {
+    return !!current.accountId && state.accounts.length > 0;
+  }
+  return current.accountId !== saved.accountId
+    || current.model !== saved.model
+    || current.thinking !== saved.thinking;
+}
+
+function renderSelectionMeta() {
+  if (!state) return;
+  const saved = activeBinding();
+  const dirty = !saved ? false : (editingSelection && isSelectionDirty());
+  $('dirty-badge').hidden = !dirty;
+  $('go-add-account').hidden = state.accounts.length > 0;
+}
+
+function accountsRenderKey() {
+  const saved = activeBinding();
+  return JSON.stringify({
+    accounts: state.accounts.map(account => [
+      account.id,
+      name(account),
+      account.status,
+      account.subscription?.tier,
+      account.quota?.updatedAt,
+      account.quota?.freshness,
+      account.quota?.staleReason,
+      account.quota?.status,
+      account.quota?.usageRows,
+      refreshingAccounts.has(account.id),
+    ]),
+    selected: saved?.accountId,
+  });
+}
+
+function updateOptions() {
+  const saved = activeBinding();
+  const key = accountsRenderKey();
+  if (key !== lastAccountsKey) {
+    const current = $('execution-account').value;
+    $('execution-account').replaceChildren();
+    option($('execution-account'), '', state.accounts.length ? '选择接管账号' : '请先添加账号');
+    state.accounts.forEach(account => {
+      option($('execution-account'), account.id, name(account) + (account.status === 'ready' ? '' : ' · 需重新授权'));
+    });
+    if (accountById(current)) $('execution-account').value = current;
+    lastAccountsKey = key;
+    renderAccounts();
+  }
+  if (!$('model').options.length) {
+    for (const model of state.models) option($('model'), model.id, model.name);
+  }
+  const revision = JSON.stringify(saved);
+  if (!initialized || (!editingSelection && revision !== bindingRevision)) {
+    if (saved && accountById(saved.accountId)) {
+      $('execution-account').value = saved.accountId;
+      $('model').value = saved.model; $('thinking').value = String(saved.thinking);
+    } else {
+      $('execution-account').value = state.accounts[0]?.id || '';
+      $('model').value = state.models[0]?.id || 'gemini-neon'; $('thinking').value = '1';
+    }
+    initialized = true;
+  }
+  bindingRevision = revision;
+  renderSelectionMeta();
+}
+
+function renderBanners() {
+  if (!state) return;
+  const hasError = !!state.lastError;
+  $('circuit-banner').hidden = !hasError;
+  if (hasError) {
+    const errCode = state.lastError.code || state.lastError.error?.code;
+    const errTime = state.lastError.at ? `（${date(state.lastError.at)}）` : '';
+    const errCid = state.lastError.conversationId;
+    const cidNote = errCid && errCid !== conversationId ? ` · 会话 ${errCid.slice(0, 8)}` : '';
+    const countNote = state.circuitCount > 1 ? `（共 ${state.circuitCount} 个会话待重试）` : '';
+    $('circuit-message').textContent = humanError(errCode) + errTime + cidNote + countNote;
+  }
+  const showBusy = state.enabled && state.host.status !== 'idle';
+  $('busy-banner').hidden = !showBusy;
+  if (showBusy) {
+    $('busy-message').textContent = state.host.status === 'busy'
+      ? '当前回合仍在执行或等待审批，已锁定通道与配置切换。'
+      : '暂时无法确认会话状态，已锁定通道与配置切换。';
+  }
+}
+
+function renderButtons() {
+  if (!state) return;
+  const saved = activeBinding();
+  const canSwitch = state.host.canSwitch && !state.closing;
+  const hasSelected = !!$('execution-account').value && !!$('model').value;
+  const hasReadyAccount = state.accounts.some(account => account.status === 'ready');
+
+  $('mode-toggle').disabled = working || !canSwitch || (!state.enabled && !saved && !hasReadyAccount);
+  if (pendingEnable) {
+    $('apply-selection').textContent = '保存并启用接管';
+    $('apply-selection').disabled = working || !canSwitch || !hasSelected;
+  } else if (!saved || isSelectionDirty()) {
+    $('apply-selection').textContent = '保存配置';
+    $('apply-selection').disabled = working || !canSwitch || !hasSelected;
+  } else {
+    $('apply-selection').textContent = '已保存生效';
+    $('apply-selection').disabled = true;
+  }
+
+  $('add-account').disabled = working;
+  $('cancel').hidden = !state.enabled || state.host.status === 'idle';
+  $('cancel').disabled = working || !saved;
+  $('retry').hidden = !state.lastError;
+  $('retry').disabled = working || !canSwitch;
+}
+
+function renderState() {
+  const saved = activeBinding();
+  if (state.enabled || saved || !state.accounts.some(account => account.status === 'ready')) {
+    pendingEnable = false;
+  }
+  updateOptions();
+
+  const isPending = !state.enabled && pendingEnable;
+  $('channel-card').classList.toggle('is-enabled', !!state.enabled);
+  $('channel-card').classList.toggle('is-pending', isPending);
+
+  if (state.enabled) {
+    $('mode-title').textContent = 'Gemini 全局接管';
+    $('mode-help').textContent = '后续所有新建与已有对话都自动由下方配置的 Gemini 账号和模型接管。';
+  } else if (isPending) {
+    $('mode-title').textContent = '待保存配置后启用';
+    $('mode-help').textContent = '请在下方确认账号、模型与思考档位，点击「保存并启用接管」立即生效。';
+  } else {
+    $('mode-title').textContent = 'Antigravity 原生';
+    $('mode-help').textContent = saved
+      ? '当前使用 Antigravity 原生通道，开启总开关即可由 Gemini 接管所有对话。'
+      : '当前使用 Antigravity 原生通道。打开总开关并保存配置后，将自动接管所有对话。';
+  }
+
+  $('mode-toggle').setAttribute('aria-checked', String(!!state.enabled || isPending));
+
+  const showTakeover = !!state.enabled && !!saved;
+  $('takeover-indicator').hidden = !showTakeover;
+  if (showTakeover) {
+    $('takeover-text').textContent = state.host.status === 'busy'
+      ? 'Gemini 接管会话中 · 回合执行中'
+      : 'Gemini 接管会话中';
+  }
+
+  $('host-status').textContent = ({
+    idle: '会话空闲，可以切换',
+    busy: '回合执行中，配置已锁定',
+    unknown: '暂时无法确认会话状态',
+  })[state.host.status] || '正在核对状态';
+  $('host-dot').className = 'dot ' + (({ idle: 'ready', busy: 'busy' })[state.host.status] || '');
+  $('session-id').textContent = conversationId ? conversationId.slice(0, 8) : '全局面板';
+
+  const bindingSummary = saved
+    ? `${name(accountById(saved.accountId))} · ${modelName(saved.model)} · ${saved.thinking === 2 ? '深入' : '标准'}`
+    : '尚未配置';
+  $('header-binding-pill').textContent = bindingSummary;
+  $('binding-status').textContent = saved ? (state.enabled ? '接管中' : '已保存') : '尚未配置';
+  $('binding-status').className = 'badge ' + (saved ? (state.enabled ? 'badge-ok' : 'badge-accent') : '');
+  $('current-binding').textContent = saved
+    ? `当前配置：${bindingSummary}`
+    : '选择要用于接管对话的 Gemini 账号、模型与思考档位。';
+
+  $('accounts-count').textContent = String(state.accounts.length);
+  $('accounts-alert-dot').hidden = !state.accounts.some(account => account.status !== 'ready');
+
+  if (state.lastError) {
+    $('activity-origin').textContent = '请求已停止';
+    $('activity-origin').className = 'badge badge-danger';
+    $('activity').textContent = humanError(state.lastError.code || state.lastError.error?.code);
+  } else if (state.lastReply) {
+    $('activity-origin').textContent = 'Gemini API';
+    $('activity-origin').className = 'badge badge-ok';
+    const recent = state.lastReply;
+    const toolsText = recent.toolNames?.length ? ` · 调用 ${recent.toolNames.length} 项原生工具` : '';
+    $('activity').textContent = `${modelName(recent.model)} · ${date(recent.at || recent.completedAt || recent.timestamp)} · 已通过响应校验${toolsText}`;
+  } else {
+    $('activity-origin').textContent = '尚无请求';
+    $('activity-origin').className = 'badge';
+    $('activity').textContent = '开启并保存配置后，在 Antigravity 任意会话发送消息即可生效。';
+  }
+
+  renderBanners();
+  renderButtons();
+}
+
+function rowButton(label, handler, className = '') {
+  const button = document.createElement('button');
+  button.textContent = label;
+  button.type = 'button';
+  if (className) button.className = className;
+  button.onclick = handler;
+  return button;
+}
+
+function badge(text, variant = '') {
+  const el = document.createElement('span');
+  el.className = 'badge' + (variant ? ' ' + variant : '');
+  el.textContent = text;
+  return el;
+}
+
+function renderAccountQuota(account) {
+  const quota = account.quota;
+  const box = document.createElement('div');
+  box.className = 'account-quota';
+
+  const head = document.createElement('div');
+  head.className = 'account-quota-head';
+
+  const meta = document.createElement('div');
+  meta.className = 'account-quota-meta';
+  const freshnessEl = document.createElement('span');
+  if (quota?.updatedAt) {
+    const failed = quota.status === 'error';
+    freshnessEl.className = 'freshness ' + (failed ? 'warn' : 'ok');
+    freshnessEl.textContent = `采集：${date(quota.updatedAt)}` + (failed ? ' · 刷新失败' : '');
+    freshnessEl.setAttribute('title', `${date(quota.updatedAt)} · ${timezone}`);
+  } else {
+    freshnessEl.className = 'freshness neutral';
+    freshnessEl.textContent = '尚未采集';
+  }
+  meta.append(badge(tierLabel(account.subscription?.tier)), freshnessEl);
+
+  const isRefreshing = refreshingAccounts.has(account.id);
+  const refreshBtn = rowButton(isRefreshing ? '刷新中…' : '↻ 刷新', () => refreshAccountQuota(account.id), 'quota-refresh-btn');
+  refreshBtn.disabled = working || isRefreshing;
+  refreshBtn.setAttribute('aria-label', `刷新 ${name(account)} 的额度`);
+  head.append(meta, refreshBtn);
+  box.append(head);
+
+  const rows = quota?.usageRows || [];
+  if (rows.length) {
+    const windows = document.createElement('div');
+    windows.className = 'account-quota-windows';
+    for (const raw of rows) {
+      const view = quotaView(raw);
+      const win = document.createElement('div');
+      win.className = 'quota-window';
+
+      const winHead = document.createElement('div');
+      winHead.className = 'quota-window-head';
+      const label = document.createElement('span');
+      label.textContent = view.label;
+      const percent = document.createElement('strong');
+      percent.textContent = view.text;
+      winHead.append(label, percent);
+
+      const track = document.createElement('div');
+      track.className = 'quota-track' + (view.percent === null ? ' unknown' : '');
+      if (view.percent !== null) {
+        const fill = document.createElement('div');
+        fill.className = 'quota-fill' + (view.percent >= 85 ? ' high' : '');
+        fill.style.width = view.percent + '%';
+        track.append(fill);
+      }
+
+      const time = document.createElement('div');
+      time.className = 'quota-time';
+      time.textContent = countdown(view.refreshAt) + (view.refreshAt ? ` · ${date(view.refreshAt)}` : '');
+
+      win.append(winHead, track, time);
+      windows.append(win);
+    }
+    box.append(windows);
+  } else {
+    const empty = document.createElement('p');
+    empty.className = 'account-quota-empty';
+    empty.textContent = '尚未获得可显示的官方额度，可点击右上角手动刷新。';
+    box.append(empty);
+  }
+
+  return box;
+}
+
+function renderAccounts() {
+  const list = $('accounts-list'); list.replaceChildren();
+  if (!state?.accounts?.length) {
+    const empty = document.createElement('p');
+    empty.className = 'muted';
+    empty.textContent = '添加本人 Google 账号，完成授权后即可使用。';
+    list.append(empty);
+    return;
+  }
+  const saved = activeBinding();
+  for (const account of state.accounts) {
+    const isSelected = account.id === saved?.accountId;
+    const row = document.createElement('div');
+    row.className = 'account-row' + (isSelected ? ' selected' : '');
+
+    const top = document.createElement('div'); top.className = 'account-head';
+    const titleGroup = document.createElement('div'); titleGroup.className = 'account-title-group';
+    const title = document.createElement('span'); title.className = 'account-name'; title.textContent = name(account);
+    titleGroup.append(title);
+    if (isSelected) titleGroup.append(badge('当前配置', 'badge-accent'));
+
+    const status = badge(account.status === 'ready' ? '已授权' : '需重新授权', account.status === 'ready' ? 'badge-ok' : 'badge-warn');
+    top.append(titleGroup, status);
+
+    const email = document.createElement('div'); email.className = 'account-email'; email.textContent = account.email;
+
+    const actions = document.createElement('div'); actions.className = 'account-actions';
+    actions.append(
+      rowButton('修改备注', () => {
+        editAccountId = account.id;
+        $('edit-note').value = account.note || '';
+        $('edit-dialog').showModal();
+        $('edit-note').focus();
+      }),
+      rowButton('重新授权', () => openLogin(account)),
+      rowButton('移除', () => {
+        removeAccountId = account.id;
+        $('remove-account-label').textContent = name(account) + ' · ' + account.email;
+        $('remove-dialog').showModal();
+      }),
+    );
+
+    row.append(top, email, renderAccountQuota(account), actions);
+    list.append(row);
+  }
+}
+
+async function refreshAccountQuota(accountId, { silent = false } = {}) {
+  if (!accountId || refreshingAccounts.has(accountId)) return;
+  refreshingAccounts.add(accountId);
+  if (state) renderAccounts();
+  try {
+    await api('/api/account/quota', { accountId });
+  } catch (error) {
+    if (!silent) notice(humanError(codeOf(error)), true);
+  } finally {
+    refreshingAccounts.delete(accountId);
+    await load();
+  }
+}
+
+async function fetchInitialQuotas() {
+  if (document.hidden || !state?.accounts?.length) return;
+  const targets = state.accounts.filter(account => account.status === 'ready' && !initialQuotaRequested.has(account.id));
+  if (!targets.length) return;
+  for (const account of targets) initialQuotaRequested.add(account.id);
+  await Promise.allSettled(targets.map(account => refreshAccountQuota(account.id, { silent: true })));
+}
+
+async function load() {
+  try {
+    const value = await api('/api/state', { conversationId });
+    state = value;
+    renderState();
+  } catch (error) {
+    pendingEnable = false;
+    if (state) {
+      state.host = { ...state.host, status: 'unknown', canSwitch: false };
+      $('host-status').textContent = '暂时无法确认会话状态';
+      $('host-dot').className = 'dot';
+      renderBanners();
+      renderButtons();
+    }
+    notice(humanError(codeOf(error)), true);
+  }
+}
+
+function selected() {
+  return { accountId: $('execution-account').value, model: $('model').value, thinking: Number($('thinking').value) };
+}
+
+$('tab-accounts').onclick = () => switchTab('accounts');
+$('tab-session').onclick = () => switchTab('session');
+$('tab-accounts').addEventListener('keydown', event => {
+  if (event.key === 'ArrowRight') { switchTab('session'); $('tab-session').focus(); }
+});
+$('tab-session').addEventListener('keydown', event => {
+  if (event.key === 'ArrowLeft') { switchTab('accounts'); $('tab-accounts').focus(); }
+});
+switchTab('accounts');
+$('go-add-account').onclick = () => { switchTab('accounts'); openLogin(); };
+$('notice-close').onclick = () => notice('');
+
+$('selection-form').onsubmit = event => {
+  event.preventDefault();
+  const shouldEnable = pendingEnable;
+  action(async () => {
+    await api('/api/select', { ...(conversationId ? { conversationId } : {}), ...selected() });
+    if (shouldEnable) {
+      await api('/api/mode', { ...(conversationId ? { conversationId } : {}), enabled: true });
+      pendingEnable = false;
+    }
+    editingSelection = false;
+    lastAccountsKey = '';
+  }, shouldEnable
+    ? '已保存配置，Gemini 正在接管所有对话。'
+    : (state?.enabled ? '配置已更新，后续对话将使用新配置。' : '配置已保存，开启总开关后生效。'));
+};
+
+for (const id of ['execution-account', 'model', 'thinking']) {
+  $(id).onchange = () => { editingSelection = true; renderSelectionMeta(); renderButtons(); };
+}
+
+$('mode-toggle').onclick = () => {
+  if (!state) return;
+  const saved = activeBinding();
+  if (!state.enabled && !saved) {
+    pendingEnable = !pendingEnable;
+    if (pendingEnable) switchTab('session');
+    renderState();
+    return;
+  }
+  action(() => api('/api/mode', { ...(conversationId ? { conversationId } : {}), enabled: !state.enabled }));
+};
+
+$('retry').onclick = () => action(() => api('/api/retry', { ...(conversationId ? { conversationId } : {}) }), '已允许重试，请在原聊天框继续发送消息。');
+$('cancel').onclick = () => action(() => api('/api/cancel', { ...(conversationId ? { conversationId } : {}) }), '已请求取消当前回合。');
+$('add-account').onclick = () => openLogin();
+
+function clearLoginUi() {
+  clearInterval(loginPoll);
+  clearTimeout(copyTimer);
+  login = null;
+  $('open-login').removeAttribute('href');
+  $('login-expires').hidden = true;
+  $('login-expires').textContent = '';
+  $('copy-login-url').textContent = '复制链接';
+}
+
+function openLogin(account) {
+  if (login) return;
+  loginEpoch++;
+  $('login-title').textContent = account ? '重新授权 Gemini 账号' : '添加 Gemini 账号';
+  $('login-email').value = account?.email || ''; $('login-note').value = account?.note || '';
+  $('login-form').dataset.replaceAccountId = account?.id || '';
+  $('login-error').hidden = true; $('login-progress').hidden = true;
+  $('login-expires').hidden = true; $('login-expires').textContent = '';
+  $('login-email').disabled = !!account;
+  $('start-login').disabled = false; $('login-dialog').showModal();
+}
+
+$('login-form').onsubmit = async event => {
+  event.preventDefault(); $('start-login').disabled = true; $('login-error').hidden = true;
+  const epoch = ++loginEpoch;
+  try {
+    const replaceAccountId = $('login-form').dataset.replaceAccountId;
+    const started = await api('/api/account/login', {
+      note: $('login-note').value, ...($('login-email').value ? { loginHint: $('login-email').value } : {}),
+      ...(replaceAccountId ? { replaceAccountId } : {}),
+    });
+    if (epoch !== loginEpoch) {
+      try { await api('/api/account/cancel-login', { loginId: started.loginId }); } catch {}
+      return;
+    }
+    login = started;
+    const url = new URL(login.authorizationUrl);
+    if (url.protocol !== 'https:' || url.hostname !== 'accounts.google.com' || url.username || url.password) throw new Error();
+    $('open-login').href = url.href; $('login-progress').hidden = false;
+    $('login-status').textContent = '等待在浏览器完成授权…';
+    const expiry = loginExpiryText(login.expiresAt);
+    $('login-expires').textContent = expiry;
+    $('login-expires').hidden = !expiry;
+    loginPoll = setInterval(checkLogin, 1800);
+  } catch (error) {
+    if (epoch !== loginEpoch) return;
+    $('login-error').textContent = humanError(codeOf(error)); $('login-error').hidden = false; $('start-login').disabled = false;
+  }
+};
+
+$('copy-login-url').onclick = async () => {
+  const url = login?.authorizationUrl;
+  if (!url) return;
+  try {
+    if (window.navigator?.clipboard?.writeText) {
+      await window.navigator.clipboard.writeText(url);
+      $('copy-login-url').textContent = '已复制';
+      clearTimeout(copyTimer);
+      copyTimer = setTimeout(() => { $('copy-login-url').textContent = '复制链接'; }, 2000);
+    }
+  } catch {}
+};
+
+async function checkLogin() {
+  if (!login) return;
+  const currentId = login.loginId, epoch = loginEpoch;
+  try {
+    const result = await api('/api/account/login-status', { loginId: currentId });
+    if (epoch !== loginEpoch || currentId !== login?.loginId) return;
+    if (result.status === 'completed') {
+      clearLoginUi();
+      $('login-dialog').close(); lastAccountsKey = '';
+      await load();
+      await fetchInitialQuotas();
+      notice('账号已添加，授权网页现在可以关闭。');
+    } else if (!['pending', 'processing'].includes(result.status)) {
+      clearLoginUi();
+      $('login-status').textContent = result.status === 'cancelled' ? '授权已取消。' : humanError(result.errorCode);
+      $('start-login').disabled = false;
+    } else {
+      $('login-status').textContent = result.status === 'processing' ? '正在核实 Google 账号…' : '等待在浏览器完成授权…';
+      const expiry = loginExpiryText(login.expiresAt);
+      $('login-expires').textContent = expiry;
+      $('login-expires').hidden = !expiry;
+    }
+  } catch (error) {
+    if (epoch === loginEpoch && currentId === login?.loginId) $('login-status').textContent = humanError(codeOf(error));
+  }
+}
+
+async function closeLogin() {
+  loginEpoch++;
+  if (login) {
+    try { await api('/api/account/cancel-login', { loginId: login.loginId }); } catch {}
+  }
+  clearLoginUi();
+  $('callback-url').value = ''; $('login-dialog').close(); await load();
+}
+
+$('close-login').onclick = closeLogin; $('cancel-login').onclick = closeLogin;
+$('login-dialog').addEventListener('cancel', event => { event.preventDefault(); closeLogin(); });
+$('submit-callback').onclick = async () => {
+  if (!login) return;
+  try {
+    await api('/api/account/callback', { loginId: login.loginId, callbackUrl: $('callback-url').value });
+    $('callback-url').value = '';
+    await checkLogin();
+  } catch (error) {
+    $('login-error').textContent = humanError(codeOf(error));
+    $('login-error').hidden = false;
+  }
+};
+
+$('edit-form').onsubmit = event => {
+  event.preventDefault();
+  action(async () => {
+    await api('/api/account/rename', { accountId: editAccountId, note: $('edit-note').value });
+    $('edit-dialog').close(); lastAccountsKey = '';
+  }, '备注已保存。');
+};
+$('cancel-edit').onclick = () => $('edit-dialog').close();
+$('cancel-remove').onclick = () => $('remove-dialog').close();
+$('confirm-remove').onclick = () => action(async () => {
+  await api('/api/account/remove', { accountId: removeAccountId });
+  initialQuotaRequested.delete(removeAccountId);
+  $('remove-dialog').close();
+  lastAccountsKey = ''; editingSelection = false;
+}, '本机账号已移除。');
+
+function pollVisible() {
+  clearInterval(localPoll);
+  if (!document.hidden) {
+    load();
+    localPoll = setInterval(load, 3000);
+  }
+}
+document.addEventListener('visibilitychange', pollVisible);
+setInterval(() => { if (!document.hidden && state) renderAccounts(); }, 15000);
+await load();
+await fetchInitialQuotas();
+pollVisible();
