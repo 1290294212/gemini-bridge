@@ -37,6 +37,42 @@ test('verified assistant prefix continues with only the new host contents', () =
   assert.deepEqual(ticket.deltaContext.contents, request.hostContext.contents.slice(-1));
   assert.ok(!JSON.stringify(ticket.deltaContext).includes('private first'));
 });
+test('account catch-up validates completed tools and preserves the known waterline across snapshot restore', () => {
+  const store = new ContinuationStore();
+  const request = seed(store);
+  const functionCall = { id: 'tool-from-b', name: 'read_file', args: { Path: 'sample.txt' } };
+  request.hostContext.contents.push(
+    { role: 'model', parts: [{ functionCall }, { text: 'Read completed.' }] },
+    { role: 'model', parts: [{ functionResponse: { id: functionCall.id, name: functionCall.name, response: { output: 'actual data' } } }] },
+    { role: 'model', parts: [{ text: 'Completed by B.' }] },
+    { role: 'user', parts: [{ text: 'Resume current task.' }] },
+  );
+  const before = progress(store.getMapping(request));
+  store.markCatchUp({ ...request, geminiConversationId: 'remote-one' });
+  for (const changed of ['none', 'direct-send', 'old-history', 'wrong-id', 'unfinished-tool', 'duplicate-result', 'uncertain']) {
+    const snapshot = store.exportState();
+    if (changed === 'direct-send') delete snapshot.records[0].catchUpPending;
+    if (changed === 'uncertain') Object.assign(snapshot.records[0], { status: 'blocked', blockedReason: 'request_failed' });
+    const restored = new ContinuationStore({ snapshot });
+    const incoming = structuredClone(request);
+    if (changed === 'old-history') incoming.hostContext.contents[0].parts[0].text = 'edited';
+    if (changed === 'wrong-id') incoming.hostContext.contents[4].parts[0].functionResponse.id = 'other';
+    if (changed === 'unfinished-tool') incoming.hostContext.contents.splice(4, 1);
+    if (changed === 'duplicate-result') incoming.hostContext.contents.push(structuredClone(incoming.hostContext.contents[4]));
+    if (!['none', 'direct-send'].includes(changed)) {
+      assert.throws(() => restored.begin(incoming), { code: 'CONTEXT_SYNC_REQUIRED' }, changed);
+      assert.deepEqual(progress(restored.getMapping(incoming)), before);
+      continue;
+    }
+    const ticket = restored.begin(incoming);
+    assert.equal(ticket.reason, 'account_catch_up');
+    assert.equal(ticket.continuation.expectedConvId, 'remote-one');
+    assert.deepEqual(ticket.deltaContext.contents, incoming.hostContext.contents.slice(2));
+    assert.equal(restored.commit(ticket, { handle: handle(), assistant }), true);
+    assert.equal(restored.getMapping(incoming).syncVersion, 1);
+    assert.equal(restored.getMapping(incoming).catchUpPending, undefined);
+  }
+});
 test('model and thinking changes reuse the same account+CID mapping', () => {
   const store = new ContinuationStore(), request = seed(store);
   request.model = 'different-model'; request.thinking = 0;
@@ -78,11 +114,9 @@ for (const [name, change] of [
   const mapping = blocked(store, request, 'history_changed');
   assert.equal(mapping.geminiConversationId, 'remote-one'); assert.deepEqual(progress(mapping), before);
   assert.throws(() => store.begin(request), { code: 'CONTEXT_SYNC_REQUIRED' });
-  store.markPending({ ...request, geminiConversationId: 'remote-one' });
-  const ticket = store.begin(request); assert.equal(ticket.mode, 'resynced');
-  assert.equal(ticket.reason, 'manual_sync');
-  assert.equal(store.commit(ticket, { handle: handle(), assistant }), true);
-  assert.equal(store.begin(next(request)).mode, 'continued');
+  store.markCatchUp({ ...request, geminiConversationId: 'remote-one' });
+  assert.throws(() => store.begin(request), { code: 'CONTEXT_SYNC_REQUIRED' });
+  assert.deepEqual(progress(store.getMapping(request)), before);
 });
 test('a fresh matching host view recovers a pre-send history block after restart', () => {
   const store = new ContinuationStore(), good = seed(store);
@@ -193,7 +227,7 @@ test('in-flight scope is busy across model changes and stale commits cannot rest
   const store = new ContinuationStore(), request = seed(store), ticket = store.begin(request);
   assert.equal(store.getMapping(request).status, 'busy');
   assert.throws(() => store.begin({ ...request, thinking: 2 }), { code: 'CONTINUATION_BUSY' });
-  assert.throws(() => store.markPending({ ...request, geminiConversationId: 'remote-one' }), { code: 'CONTINUATION_BUSY' });
+  assert.throws(() => store.markCatchUp({ ...request, geminiConversationId: 'remote-one' }), { code: 'CONTINUATION_BUSY' });
   store.invalidate(request);
   assert.equal(store.commit(ticket, { handle: handle(), assistant }), false);
   assert.equal(store.begin(request).mode, 'full');
@@ -283,17 +317,17 @@ test('failed or cancelled requests block the known scope instead of authorizing 
     assert.equal(blocked(store, request).geminiConversationId, 'remote-one');
     assert.deepEqual(progress(store.getMapping(request)), before);
     assert.throws(() => store.begin(request), { code: 'CONTEXT_SYNC_REQUIRED' });
-    store.markPending({ ...request, geminiConversationId: 'remote-one' });
-    assert.equal(store.begin(request).mode, 'resynced');
+    assert.throws(() => store.markCatchUp({ ...request, geminiConversationId: 'remote-one' }), { code: 'CONTEXT_SYNC_REQUIRED' });
   }
 });
 test('even failed first initialization becomes known and requires explicit sync or reset', () => {
   const store = new ContinuationStore(), request = input(), ticket = store.begin(request);
   store.abort(ticket); assert.equal(blocked(store, request).geminiConversationId, null);
   assert.throws(() => store.begin(request), { code: 'CONTEXT_SYNC_REQUIRED' });
-  assert.throws(() => store.markPending({ ...request, geminiConversationId: 'stale' }), { code: 'MAPPING_CHANGED' });
-  store.markPending({ ...request, geminiConversationId: null });
-  const synced = store.begin(request); assert.equal(synced.mode, 'full'); assert.equal(synced.reason, 'manual_sync');
+  assert.throws(() => store.markCatchUp({ ...request, geminiConversationId: 'stale' }), { code: 'MAPPING_CHANGED' });
+  assert.throws(() => store.markCatchUp({ ...request, geminiConversationId: null }), { code: 'CONTEXT_SYNC_REQUIRED' });
+  store.invalidate(request);
+  assert.equal(store.begin(request).mode, 'full');
 });
 test('invalid or missing handles retain progress and old remote ID but block future continuation', () => {
   for (const invalidHandle of [undefined, { conversationId: 'remote-one', bytes: Buffer.alloc(0) }, handle('wrong-remote')]) {
@@ -316,19 +350,17 @@ test('handle buffers are copied at commit, begin and export', () => {
   store.commit(store.begin(request), { handle: h, assistant }); h.bytes.fill(0);
   const snapshot = store.exportState(); snapshot.records[0].handle.bytes = '';
   const ticket = store.begin(next(request)); assert.equal(ticket.continuation.bytes.toString(), 'opaque-private-session');
-  ticket.continuation.bytes.fill(0); store.abort(ticket);
-  store.markPending({ ...request, geminiConversationId: 'remote-one' });
+  ticket.continuation.bytes.fill(0); store.abort(ticket, { notSent: true });
+  store.markCatchUp({ ...request, geminiConversationId: 'remote-one' });
   assert.equal(store.begin(next(request)).continuation.bytes.toString(), 'opaque-private-session');
 });
-test('unsupported media on an existing scope blocks until explicitly authorized sync', () => {
+test('unsupported media on an existing scope cannot schedule catch-up', () => {
   const store = new ContinuationStore(), request = seed(store);
   request.hostContext.contents.at(-1).parts.push({ fileData: { mimeType: 'image/png', attachment: 1 } });
   assert.throws(() => store.begin(request), { code: 'UNSUPPORTED_MEDIA_CONTINUATION' });
   assert.equal(blocked(store, request, 'unsupported_media').geminiConversationId, 'remote-one');
-  store.markPending({ ...request, geminiConversationId: 'remote-one' });
-  const ticket = store.begin(request); assert.equal(ticket.mode, 'full'); assert.equal(ticket.reason, 'manual_sync');
-  assert.equal(store.commit(ticket, { handle: handle('media-remote'), assistant }), false);
-  assert.equal(blocked(store, request, 'unsupported_media').geminiConversationId, 'media-remote');
+  assert.throws(() => store.markCatchUp({ ...request, geminiConversationId: 'remote-one' }), { code: 'CONTEXT_SYNC_REQUIRED' });
+  assert.throws(() => store.begin(request), { code: 'UNSUPPORTED_MEDIA_CONTINUATION' });
 });
 test('first media synchronization records progress even if no handle was returned', () => {
   const store = new ContinuationStore(), request = input();
@@ -336,8 +368,7 @@ test('first media synchronization records progress even if no handle was returne
   assert.equal(store.commit(store.begin(request), { assistant }), false);
   const mapping = blocked(store, request, 'unsupported_media');
   assert.equal(mapping.geminiConversationId, null); assert.equal(mapping.syncVersion, 1);
-  store.markPending({ ...request, geminiConversationId: null });
-  assert.equal(store.begin(request).reason, 'manual_sync');
+  assert.throws(() => store.markCatchUp({ ...request, geminiConversationId: null }), { code: 'CONTEXT_SYNC_REQUIRED' });
 });
 test('fingerprinted images continue in the same remote scope with only new attachments', () => {
   const store = new ContinuationStore(), base = input();
@@ -373,15 +404,16 @@ test('revokePending preserves completed mappings and clear is an explicit memory
   assert.equal(store.begin(completed).mode, 'continued'); assert.equal(store.getMapping(input('pending')).status, 'blocked');
   store.clear(); assert.deepEqual(store.exportState(), { version: 2, records: [] });
 });
-test('manual sync is idempotent and updates progress only after accepted response', () => {
+test('queued catch-up is idempotent and updates progress only after an accepted response', () => {
   let now = 100;
   const store = new ContinuationStore({ now: () => now }), request = seed(store), before = progress(store.getMapping(request));
-  for (let i = 0; i < 2; i++) store.markPending({ ...request, geminiConversationId: 'remote-one' });
-  assert.equal(store.getMapping(request).syncPending, true); assert.deepEqual(progress(store.getMapping(request)), before);
-  now = 200; const ticket = store.begin(request); assert.equal(ticket.mode, 'resynced');
+  for (let i = 0; i < 2; i++) store.markCatchUp({ ...request, geminiConversationId: 'remote-one' });
+  assert.equal(store.getMapping(request).catchUpPending, true); assert.deepEqual(progress(store.getMapping(request)), before);
+  now = 200; const ticket = store.begin(request); assert.equal(ticket.mode, 'continued');
   assert.equal(store.commit(ticket, { handle: handle(), assistant }), true);
-  const mapping = store.getMapping(request); assert.equal(mapping.syncVersion, 2);
-  assert.equal(mapping.initializedAt, new Date(200).toISOString()); assert.equal(mapping.lastIncrementalAt, null);
+  const mapping = store.getMapping(request); assert.equal(mapping.syncVersion, 1);
+  assert.equal(mapping.initializedAt, new Date(100).toISOString());
+  assert.equal(mapping.lastIncrementalAt, new Date(200).toISOString());
 });
 test('restart restores the exact ID, context hashes, offered calls and incremental prefix', () => {
   const original = new ContinuationStore(), call = { role: 'model', parts: [{ functionCall: { id: 'call1', name: 'read_file', args: { secret: 'tool-argument' } } }] };
@@ -450,9 +482,10 @@ test('snapshot validation rejects exotic arrays, symbols, accessors and inconsis
 test('failed first requests and known blocks survive repeated snapshot round trips', () => {
   const first = new ContinuationStore(), request = input(); first.abort(first.begin(request));
   const second = new ContinuationStore({ snapshot: first.exportState() });
-  second.markPending({ ...request, geminiConversationId: null });
   const third = new ContinuationStore({ snapshot: second.exportState() });
-  assert.equal(third.begin(request).reason, 'manual_sync');
+  assert.throws(() => third.begin(request), { code: 'CONTEXT_SYNC_REQUIRED' });
+  third.invalidate(request);
+  assert.equal(third.begin(request).reason, 'first_request');
   third.abort({}); // An unrelated late abort cannot remove or unlock the active scope.
   assert.equal(third.getMapping(request).status, 'busy');
 });
@@ -464,17 +497,16 @@ test('explicit failure blocking revokes pending work and preserves completed unr
   assert.equal(store.begin(other).mode, 'continued');
 });
 
-test('manual resync identifies new attachment contents only when accepted history is unchanged', () => {
+test('queued catch-up includes only new attachments and rejects edited history', () => {
   for (const edited of [false, true]) {
     const store = new ContinuationStore(), base = input();
     base.hostContext.contents[0].parts.push({ inlineData: { mimeType: 'image/png', attachment: 1, sha256: 'a'.repeat(64) } });
     const request = seed(store, base);
     request.hostContext.contents.at(-1).parts.push({ inlineData: { mimeType: 'image/png', attachment: 2, sha256: 'b'.repeat(64) } });
     if (edited) request.hostContext.contents[0].parts[0].text = 'explicit edit';
-    store.markPending({ ...request, geminiConversationId: 'remote-one' });
-    const ticket = store.begin(request);
-    assert.equal(ticket.mode, 'resynced');
-    assert.deepEqual(ticket.attachmentContents, edited ? request.hostContext.contents : request.hostContext.contents.slice(-1));
+    store.markCatchUp({ ...request, geminiConversationId: 'remote-one' });
+    if (edited) assert.throws(() => store.begin(request), { code: 'CONTEXT_SYNC_REQUIRED' });
+    else assert.deepEqual(store.begin(request).deltaContext.contents, request.hostContext.contents.slice(-1));
   }
 });
 

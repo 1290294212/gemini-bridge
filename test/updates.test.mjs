@@ -27,3 +27,30 @@ test('update checker offers only newer official packages and throttles concurren
   response = release('1.9.8');
   assert.equal((await check()).status, 'current');
 });
+
+test('a rate-limited API falls back to a verified package on the official release page', async () => {
+  const seen = [];
+  const origin = 'https://github.com/1290294212/gemini-bridge-for-antigravity/releases';
+  const asset = `${origin}/download/v1.4.0/gemini-bridge-for-antigravity-1.4.0.zip`;
+  const check = createUpdateChecker({ installed: '1.3.4-rc.4', async fetchImpl(url, options) {
+    seen.push([url, options.method, options.redirect]);
+    if (url.startsWith('https://api.github.com/')) return { status: 403, ok: false, headers: new Headers({ 'x-ratelimit-remaining': '0' }) };
+    return new Response(null, { status: 302, headers: { location: url === asset
+      ? 'https://release-assets.githubusercontent.com/example' : `${origin}/tag/v1.4.0` } });
+  } });
+  assert.equal((await check()).downloadUrl, asset);
+  assert.deepEqual(seen.slice(1), [[`${origin}/latest`, 'HEAD', 'manual'], [asset, 'HEAD', 'manual']]);
+});
+
+test('update fallback refuses redirects outside the official repository or asset host', async () => {
+  const origin = 'https://github.com/1290294212/gemini-bridge-for-antigravity/releases';
+  for (const location of ['https://example.invalid/tag/v1.4.0', `${origin}/tag/v1.4.0-rc.1`, 'https://example.invalid/package.zip']) {
+    let calls = 0;
+    const check = createUpdateChecker({ installed: '1.3.4-rc.4', async fetchImpl() {
+      if (++calls === 1) return new Response(null, { status: 429 });
+      return new Response(null, { status: 302, headers: { location: location.endsWith('.zip') && calls === 2
+        ? `${origin}/tag/v1.4.0` : location } });
+    } });
+    assert.equal((await check()).status, 'unavailable');
+  }
+});

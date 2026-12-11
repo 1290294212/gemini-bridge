@@ -66,6 +66,29 @@ for (const [index, name] of ['gemini-app2api', 'antigravity-add-model'].entries(
         "      const calls = items.filter(item => item.type === 'call').map(item => item.call);",
         "      if (context.requireWireCompletion === true && outputSuppressed) fail('INVALID_NATIVE_RESPONSE');\n" +
         "      const calls = items.filter(item => item.type === 'call').map(item => item.call);",
+      ).replace(
+        "    let rawText = '', frames = 0, received = 0, observedMode = null, observedThinking = null;",
+        "    let rawText = '', frames = 0, received = 0, observedMode = null, observedThinking = null;\n" +
+        '    let generationObserved = false;',
+      ).replace(
+        '          const frameResolved =',
+        '          generationObserved ||= hasContentOrComplete || Boolean(info.responseId)\n' +
+        '            || Boolean(outputShape.nativeShareableTextBytes || outputShape.nativeThoughtsPresent\n' +
+        '              || outputShape.nativeThoughtBytes || outputShape.nativeStructuredOutputPresent || outputShape.nativeRefusalPresent);\n' +
+        '          const frameResolved =',
+      ).replace(
+        '            if (quotaCode) fail(quotaCode, 429);',
+        '            if (quotaCode) throw Object.assign(protocolError(quotaCode, 429), {\n' +
+        '              quotaRejectedBeforeOutput: !generationObserved && !capturedContinuation,\n' +
+        '            });',
+      ).replace(
+        '      const committedOnFailure = committedOutput();',
+        '      if (frames === 0 && (transport.receivedBytes ?? received) === 0\n' +
+        "        && ['NATIVE_QUOTA_EXHAUSTED', 'NATIVE_RATE_LIMITED'].includes(safe.code)\n" +
+        '        && ((transport.httpStatus ?? httpStatus) === 429 || (transport.grpcStatus ?? grpc) === 8)) {\n' +
+        '        safe.quotaRejectedBeforeOutput = true;\n' +
+        '      }\n' +
+        '      const committedOnFailure = committedOutput();',
       );
     }
     if (name === 'antigravity-add-model') {

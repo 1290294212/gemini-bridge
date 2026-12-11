@@ -8,7 +8,8 @@ import { fault, json, publicError, readJson } from './host.mjs';
 import { createUpdateChecker } from './updates.mjs';
 const ROUTES = new Map([
   ['/api/mapping/sync', 'syncContext'], ['/api/mapping/reset', 'resetMapping'], ['/api/state', 'state'], ['/api/mode', 'mode'], ['/api/select', 'select'],
-  ['/api/mapping/check', 'checkContext'],
+  ['/api/mapping/check', 'checkContext'], ['/api/mapping/catch-up', 'syncContext'],
+  ['/api/mapping/initialize', 'initializeContext'],
   ['/api/default', 'setDefault'], ['/api/retry', 'retry'], ['/api/cancel', 'cancel'],
   ['/api/account/login', 'startLogin'], ['/api/account/login-status', 'loginStatus'],
   ['/api/account/callback', 'completeLogin'], ['/api/account/cancel-login', 'cancelLogin'],

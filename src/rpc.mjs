@@ -119,6 +119,9 @@ export function createRpc({
       });
       request.on('end', () => {
         const framed = Buffer.concat(chunks);
+        if (method === 'GetCascadeTrajectory' && status === 200 && grpcStatus === 5) {
+          return finish(fault('HOST_CONVERSATION_NOT_FOUND'));
+        }
         if (status !== 200 || grpcStatus !== 0) return finish(fault('HOST_RPC_FAILED'));
         if (framed.length < 5 || framed[0] !== 0 || framed.readUInt32BE(1) !== framed.length - 5) {
           return finish(fault('HOST_RPC_INVALID_RESPONSE'));

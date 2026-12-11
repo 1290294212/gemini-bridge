@@ -417,6 +417,7 @@ export class NativeDirectProvider {
     const requiresNeon = body.model === 'gemini-neon';
     const requiresCarbon = body.model === 'gemini-carbon';
     let rawText = '', frames = 0, received = 0, observedMode = null, observedThinking = null;
+    let generationObserved = false;
     let modelComplete = false, modelCompleteAt = null, lastTextProgressAt = null, lastGenerationProgressAt = null, ended = false, grpc = null, httpStatus = null, downgrade = false, phase = 'auth';
     let thoughtHighWaterBytes = 0, allowThoughtRebase = false;
     let observedFallback = null, downgradeReason = null, observedAttribution = null;
@@ -816,6 +817,9 @@ export class NativeDirectProvider {
           downgradeReason = info.downgradeReason ?? downgradeReason;
           const frameMode = info.resolvedModeCategory;
           const hasContentOrComplete = (info.text !== null && info.text.length > 0) || info.completed === true;
+          generationObserved ||= hasContentOrComplete || Boolean(info.responseId)
+            || Boolean(outputShape.nativeShareableTextBytes || outputShape.nativeThoughtsPresent
+              || outputShape.nativeThoughtBytes || outputShape.nativeStructuredOutputPresent || outputShape.nativeRefusalPresent);
           const frameResolved = (frameMode !== null && frameMode !== undefined && frameMode !== 0) || hasContentOrComplete;
           if (frameMode !== null && frameMode !== undefined && (frameMode !== 0 || hasContentOrComplete || observedMode === null)) {
             observedMode = frameMode;
@@ -843,7 +847,9 @@ export class NativeDirectProvider {
           // downgraded answer that this gateway can never return as success.
           if (downgrade) {
             const quotaCode = quotaDowngradeCode(downgradeReason);
-            if (quotaCode) fail(quotaCode, 429);
+            if (quotaCode) throw Object.assign(protocolError(quotaCode, 429), {
+              quotaRejectedBeforeOutput: !generationObserved && !capturedContinuation,
+            });
             fail('MODEL_DOWNGRADE_REJECTED');
           }
           if (outputShape.nativeRefusalPresent) fail('NATIVE_RESPONSE_REFUSED', 422);
@@ -1163,6 +1169,11 @@ export class NativeDirectProvider {
       note('provider_failure', { code: safe.code });
       let transport = {};
       try { transport = turn?.getSafeStatus?.() ?? {}; } catch {}
+      if (frames === 0 && (transport.receivedBytes ?? received) === 0
+        && ['NATIVE_QUOTA_EXHAUSTED', 'NATIVE_RATE_LIMITED'].includes(safe.code)
+        && ((transport.httpStatus ?? httpStatus) === 429 || (transport.grpcStatus ?? grpc) === 8)) {
+        safe.quotaRejectedBeforeOutput = true;
+      }
       const committedOnFailure = committedOutput();
       safe.nativeEvidence = safeNativeEvidence({
         // Keep guard-site diagnostics raised deeper in this turn; they are byte counts only.

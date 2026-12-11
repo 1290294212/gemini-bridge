@@ -43,7 +43,7 @@ const identifier = value => typeof value === 'string' && value.length > 0 && val
 const oneOf = values => value => values.includes(value);
 const metricValidators = {
   mode: oneOf(['full', 'continued', 'resynced', 'context_check']),
-  reason: oneOf(['first_request', 'matched_history', 'manual_sync', 'no_host_session', 'receipt_check']),
+  reason: oneOf(['first_request', 'matched_history', 'account_catch_up', 'manual_sync', 'no_host_session', 'receipt_check', 'connection_check']),
   contextSyncPromptBytes: value => bounded(value, MAX_BYTES),
   contextCheckPromptBytes: value => bounded(value, MAX_BYTES),
   contextBlockReason: oneOf(['short_history', 'prefix_mismatch', 'unmatched_tool_result', 'empty_delta']),

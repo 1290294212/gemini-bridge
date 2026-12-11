@@ -118,8 +118,11 @@ async function panel(initialOverrides = {}) {
           state.mapping = { ...state.mapping, status: 'unmapped', geminiConversationId: null, turns: 0, expiresAt: null };
         }
         if (route === '/api/mapping/sync') {
-          state.mapping = { ...state.mapping, syncPending: true };
+          state.mapping = { ...state.mapping, syncPending: false, catchUpPending: true };
           if (state.lastError?.conversationId === body.conversationId) state.lastError = null;
+        }
+        if (route === '/api/mapping/initialize') {
+          state.mapping = { ...state.mapping, catchUpPending: undefined, initializePending: true };
         }
         return { ok: true, json: async () => route === '/api/state' ? structuredClone(state) : {} };
       },
@@ -176,6 +179,49 @@ const mapped = () => ({
   accountId: 'account-fixture-a', conversationId: 'conversation-fixture', model: 'gemini-neon', thinking: 1,
   status: 'mapped', geminiConversationId: 'synthetic-gemini-session-A', turns: 4,
   expiresAt: '2026-12-11T04:00:00Z',
+});
+test('the unified sync button queues catch-up and the remote check stays independent', async () => {
+  const mapping = { ...mapped(), syncVersion: 3, syncedMessageCount: 321, canCheckContext: true };
+  const page = await panel({ mapping });
+  assert.equal(page.get('check-context').hidden, false);
+  assert.equal(page.get('check-context').disabled, false);
+  assert.match(page.get('context-check-hint').textContent, /续接.*没有.*回执/);
+  await page.get('check-context').onclick();
+  assert.equal(page.requests.filter(request => request.route === '/api/mapping/check').length, 1);
+  await page.get('sync-context').onclick();
+  assert.equal(page.get('sync-status').textContent, '待追平');
+  assert.match(page.get('mapping-progress').textContent, /321/);
+  assert.equal(page.requests.filter(request => request.route === '/api/mapping/sync').length, 1);
+  assert.ok(!page.requests.some(request => /generate|send-message/.test(request.route)));
+  const withReceipt = await panel({ mapping: { ...mapping, catchUpPending: true, contextCheckKind: 'receipt' } });
+  assert.equal(withReceipt.get('check-context').disabled, false);
+  await withReceipt.get('check-context').onclick();
+  assert.equal(withReceipt.get('sync-status').textContent, '待追平');
+  assert.match(withReceipt.get('notice-text').textContent, /仅核对旧回执/);
+});
+test('full initialization requires modal confirmation and applies only to the displayed mapping', async () => {
+  const page = await panel({ mapping: { ...mapped(), syncVersion: 3, syncedMessageCount: 324 } });
+  const requests = () => page.requests.filter(request => request.route === '/api/mapping/initialize');
+  assert.equal(page.get('initialize-context').disabled, false);
+  await page.get('initialize-context').onclick();
+  assert.equal(page.get('initialize-context-dialog').open, true);
+  assert.equal(requests().length, 0);
+  page.get('cancel-initialize-context').onclick();
+  assert.equal(page.get('initialize-context-dialog').open, false);
+  assert.equal(requests().length, 0);
+  await page.get('initialize-context').onclick();
+  page.state.mapping = { ...page.state.mapping, geminiConversationId: 'another-mapping' };
+  await [...page.timers.values()].find(timer => timer.delay === 3000).callback();
+  await page.get('confirm-initialize-context').onclick();
+  assert.equal(requests().length, 0);
+  await page.get('initialize-context').onclick();
+  await page.get('confirm-initialize-context').onclick();
+  assert.equal(requests().length, 1);
+  assert.equal(requests()[0].body.confirmed, true);
+  assert.equal(requests()[0].body.geminiConversationId, 'another-mapping');
+  assert.equal(page.get('sync-status').textContent, '待全量同步');
+  assert.match(page.get('mapping-progress').textContent, /324/);
+  assert.ok(!page.requests.some(request => /generate|send-message/.test(request.route)));
 });
 test('mapping card follows the saved account and host conversation across both tabs', async () => {
   const page = await panel({ mapping: mapped() });
@@ -257,7 +303,7 @@ test('configuration is the default tab and account edit expands below its summar
   assert.equal(page.get('selection-form').hidden, true);
   assert.match(page.get('current-binding').textContent, /Gemini Hydrogen/);
 });
-test('sync version and confirmed times stay visible while manual context synchronization is queued', async () => {
+test('sync version and confirmed times stay visible while incremental synchronization is queued', async () => {
   const progress = { ...mapped(), syncVersion: 3, initializedAt: '2026-12-11T02:00:00Z',
     lastSyncedAt: '2026-12-11T03:00:00Z', lastIncrementalAt: '2026-12-11T03:00:00Z',
     syncedMessageCount: 18, syncPending: false };
@@ -268,8 +314,8 @@ test('sync version and confirmed times stay visible while manual context synchro
   assert.equal(page.get('sync-context').disabled, false);
   await page.get('sync-context').onclick();
   assert.equal(page.get('mapping-version').textContent, 'v3');
-  assert.equal(page.get('sync-context').disabled, true);
-  assert.match(page.get('mapping-help').textContent, /下次发送.*完整同步/);
+  assert.equal(page.get('sync-status').textContent, '待追平');
+  assert.match(page.get('mapping-help').textContent, /下次发送.*只补发/);
   assert.deepEqual(page.requests.find(request => request.route === '/api/mapping/sync').body, {
     accountId: 'account-fixture-a', conversationId: 'conversation-fixture', model: 'gemini-neon',
     thinking: 1, geminiConversationId: 'synthetic-gemini-session-A',
@@ -303,11 +349,11 @@ test('blocked existing mappings offer explicit recovery instead of implying auto
   const page = await panel({ mapping: { ...mapped(), status: 'blocked', blockedReason: 'request_failed',
     requiresSync: true, syncVersion: 1, lastSyncedAt: '2026-12-11T05:49:36.000Z' } });
   assert.equal(page.get('mapping-status').textContent, '需确认同步');
-  assert.equal(page.get('sync-context').disabled, false);
+  assert.equal(page.get('sync-context').disabled, true);
   assert.equal(page.get('reset-mapping').disabled, false);
   assert.match(page.get('mapping-help').textContent, /不会自动.*全量/);
   await page.get('sync-context').onclick();
-  assert.equal(page.requests.filter(request => request.route === '/api/mapping/sync').length, 1);
+  assert.equal(page.requests.filter(request => request.route === '/api/mapping/sync').length, 0);
 });
 
 test('request loading reflects only a real in-flight request and stops on unknown or terminal state', async () => {
@@ -380,7 +426,7 @@ test('request diagnostics show applicable failure evidence and omit unknown fiel
   assert.equal(rows().has('实际出站载荷'), false);
   assert.equal(rows().has('归属模型'), false);
   page.state.requestLog = [{ id: 'receipt-timeout', sequence: 3, status: 'failed', mode: 'context_check',
-    code: 'CONTEXT_CHECK_FAILED', causeCode: 'NATIVE_TURN_TIMEOUT', sentPromptBytes: 152, providerAttempts: 1 }];
+    reason: 'receipt_check', code: 'CONTEXT_CHECK_FAILED', causeCode: 'NATIVE_TURN_TIMEOUT', sentPromptBytes: 152, providerAttempts: 1 }];
   await [...page.timers.values()].find(timer => timer.delay === 3000).callback();
   assert.equal(rows().get('具体原因'), 'NATIVE_TURN_TIMEOUT');
   assert.match(page.get('request-log').children[0].children[0].children[0].children.at(-1).textContent, /回执检查/);
@@ -452,19 +498,18 @@ test('circuit banner and busy banner surface top-level retry and cancel controls
   assert.equal(busyPage.get('apply-selection').disabled, true);
 });
 
-test('an interrupted first initialization offers explicit synchronization in the error banner', async () => {
+test('an interrupted first initialization requires explicit reset before replay', async () => {
   const page = await panel({
     lastError: { code: 'NATIVE_TURN_ABORTED', conversationId: 'conversation-fixture' },
     mapping: { ...mapped(), status: 'blocked', geminiConversationId: null, blockedReason: 'request_failed' },
   });
-  assert.equal(page.get('retry').textContent, '重新同步');
-  assert.match(page.get('circuit-message').textContent, /首次初始化.*下一次/);
+  assert.equal(page.get('retry').hidden, true);
+  assert.match(page.get('circuit-message').textContent, /首次初始化.*取消映射/);
+  assert.equal(page.get('sync-context').disabled, true);
   await page.get('retry').onclick();
-  assert.equal(page.requests.some(request => request.route === '/api/retry'), false);
-  assert.equal(page.requests.find(request => request.route === '/api/mapping/sync').body.geminiConversationId, null);
-  assert.equal(page.get('retry').disabled, true);
-  assert.equal(page.get('activity-origin').textContent, '待同步');
-  assert.match(page.get('notice-text').textContent, /下次发送/);
+  assert.ok(!page.requests.some(request => ['/api/retry', '/api/mapping/sync'].includes(request.route)));
+  await page.get('reset-mapping').onclick();
+  assert.equal(page.requests.find(request => request.route === '/api/mapping/reset').body.geminiConversationId, null);
 });
 
 test('recent response distinguishes continuation and full replay without claiming token savings', async () => {

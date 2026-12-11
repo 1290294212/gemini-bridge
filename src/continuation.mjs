@@ -98,6 +98,10 @@ const REASONS = new Set(['history_changed', 'request_failed', 'invalid_handle', 
 const DIGEST = /^[a-f0-9]{64}$/;
 const RECEIPT = /^[a-f0-9]{32}$/;
 const RECOVERABLE = new Set(['request_failed', 'interrupted', 'context_check_failed', 'history_changed']);
+const canCheckRemote = entry => Boolean(validHandle(entry?.handle)
+  && (entry.status !== 'blocked' || RECOVERABLE.has(entry.blockedReason)));
+const canContinue = entry => validHandle(entry.handle)
+  && (entry.status === 'mapped' || entry.blockedReason === 'history_changed');
 const MAX_FIELDS = 128, MAX_TOOL_CALLS = 256, MAX_RECORD_BYTES = 96 * 1024;
 const safeString = (value, max = 256) => typeof value === 'string' && value.length > 0 && value.length <= max;
 const scopeKey = ({ accountId, conversationId }) => {
@@ -112,6 +116,42 @@ const dataProperties = value => Reflect.ownKeys(value).every(key => typeof key =
 const exactKeys = (value, keys) => plain(value) && dataProperties(value) && Object.keys(value).length === keys.length
   && keys.every(key => Object.hasOwn(value, key))
   && Reflect.ownKeys(value).length === keys.length;
+function catchUpSafe(messages, toolCalls) {
+  const pending = new Map(toolCalls.map(({ id, name }) => [id, name]));
+  const seen = new Set(pending.keys());
+  let canRespond = false;
+  for (const { role = 'user', parts } of messages) {
+    if (!['user', 'model'].includes(role) || !parts?.length) return false;
+    const assistant = role === 'model' && parts.some(part => !part.functionResponse);
+    if (assistant && pending.size) return false;
+    for (const part of parts) {
+      if (part.functionResponse) {
+        const { id, name, response } = part.functionResponse;
+        if (assistant || !exactKeys(part, ['functionResponse']) || !pending.has(id)
+          || pending.get(id) !== name || !plain(response)) return false;
+        pending.delete(id);
+      } else if (role === 'user') {
+        if (part.functionCall) return false;
+      } else {
+        const payload = Object.hasOwn(part, 'functionCall') ? 'functionCall' : 'text';
+        if (Object.keys(part).some(key => ![payload, 'thought', 'thoughtSignature'].includes(key))
+          || (Object.hasOwn(part, 'thought') && typeof part.thought !== 'boolean')
+          || (Object.hasOwn(part, 'thoughtSignature') && typeof part.thoughtSignature !== 'string')) return false;
+        if (payload === 'text') {
+          if (typeof part.text !== 'string') return false;
+        } else {
+          const call = part.functionCall;
+          if (!exactKeys(call, ['id', 'name', 'args']) || !safeString(call.id) || !safeString(call.name)
+            || !plain(call.args) || seen.has(call.id)) return false;
+          pending.set(call.id, call.name);
+          seen.add(call.id);
+        }
+      }
+    }
+    canRespond = !assistant;
+  }
+  return (messages.length === 0 || canRespond) && pending.size === 0;
+}
 const denseArray = (value, limit) => Array.isArray(value) && value.length <= limit && Object.getPrototypeOf(value) === Array.prototype
   && dataProperties(value) && Reflect.ownKeys(value).length === value.length + 1
   && Array.from({ length: value.length }, (_, index) => Object.hasOwn(value, index)).every(Boolean);
@@ -137,7 +177,12 @@ const recordKeys = ['accountId', 'conversationId', 'model', 'thinking', 'status'
 function validateRecord(record) {
   const hasReceipt = plain(record) && Object.hasOwn(record, 'receipt');
   const hasSemantic = plain(record) && Object.hasOwn(record, 'semanticPrefixHash');
-  if (!exactKeys(record, [...recordKeys, ...(hasReceipt ? ['receipt'] : []), ...(hasSemantic ? ['semanticPrefixHash'] : [])])
+  const hasCatchUp = plain(record) && Object.hasOwn(record, 'catchUpPending');
+  const hasInitialization = plain(record) && Object.hasOwn(record, 'initializePending');
+  if (!exactKeys(record, [...recordKeys, ...(hasReceipt ? ['receipt'] : []), ...(hasSemantic ? ['semanticPrefixHash'] : []),
+    ...(hasCatchUp ? ['catchUpPending'] : []), ...(hasInitialization ? ['initializePending'] : [])])
+    || (hasCatchUp && (record.catchUpPending !== true || record.syncPending))
+    || (hasInitialization && (record.initializePending !== true || record.syncPending))
     || (hasSemantic && (typeof record.semanticPrefixHash !== 'string' || !DIGEST.test(record.semanticPrefixHash)))
     || (hasReceipt && (typeof record.receipt !== 'string' || !RECEIPT.test(record.receipt)))
     || !safeString(record.accountId) || !safeString(record.conversationId)
@@ -194,6 +239,9 @@ export class ContinuationStore {
           if (this.#entries.has(key)) throw new Error();
           const entry = copy(record);
           if (entry.handle) entry.handle.bytes = Buffer.from(entry.handle.bytes, 'base64');
+          // Older builds used this flag to authorize a full snapshot.
+          if (entry.syncPending && canContinue(entry)) entry.catchUpPending = true;
+          entry.syncPending = false;
           this.#entries.set(key, entry);
           this.#progress.set(key, { ...entry.progress, accountId: entry.accountId, conversationId: entry.conversationId });
         }
@@ -201,21 +249,36 @@ export class ContinuationStore {
     }
   }
   #block(entry, reason) {
-    entry.status = 'blocked'; entry.blockedReason = reason; entry.syncPending = false;
+    entry.status = 'blocked'; entry.blockedReason = reason;
+    delete entry.catchUpPending;
   }
-  markPending({ accountId, conversationId, geminiConversationId }) {
+  markCatchUp({ accountId, conversationId, geminiConversationId }, { pending = true } = {}) {
     const key = scopeKey({ accountId, conversationId });
     if (this.#pending.has(key) || this.#checking.has(key)) fail('CONTINUATION_BUSY');
     const entry = this.#entries.get(key);
     if (!entry) fail('MAPPING_NOT_FOUND');
     if ((entry.handle?.conversationId ?? null) !== geminiConversationId) fail('MAPPING_CHANGED');
-    entry.syncPending = true;
+    if (pending) {
+      if (!canContinue(entry)) fail('CONTEXT_SYNC_REQUIRED');
+      entry.catchUpPending = true;
+    } else {
+      delete entry.catchUpPending;
+    }
     return this.getMapping({ accountId, conversationId });
+  }
+  markInitialization({ accountId, conversationId, geminiConversationId }, { pending = true } = {}) {
+    const scope = { accountId, conversationId }, key = scopeKey(scope);
+    if (this.#pending.has(key) || this.#checking.has(key)) fail('CONTINUATION_BUSY');
+    const entry = this.#entries.get(key);
+    if (!entry) fail('MAPPING_NOT_FOUND');
+    if ((entry.handle?.conversationId ?? null) !== geminiConversationId) fail('MAPPING_CHANGED');
+    if (pending) entry.initializePending = true;
+    else delete entry.initializePending;
+    return this.getMapping(scope);
   }
   contextCheck(scope) {
     const key = scopeKey(scope), entry = this.#entries.get(key);
-    if (this.#pending.has(key) || this.#checking.has(key) || entry?.syncPending || !entry?.receipt || !validHandle(entry.handle)
-      || (entry.status === 'blocked' && !RECOVERABLE.has(entry.blockedReason))) return null;
+    if (this.#pending.has(key) || this.#checking.has(key) || !canCheckRemote(entry)) return null;
     const check = { receipt: entry.receipt, expectedConvId: entry.handle.conversationId, bytes: Buffer.from(entry.handle.bytes) };
     this.#checking.set(key, check);
     return check;
@@ -224,7 +287,7 @@ export class ContinuationStore {
     const key = scopeKey(scope), entry = this.#entries.get(key);
     if (this.#checking.get(key) !== check) return false;
     this.#checking.delete(key);
-    if (!entry || this.#pending.has(key) || entry.syncPending || entry.receipt !== check.receipt
+    if (!canCheckRemote(entry) || this.#pending.has(key) || entry.receipt !== check.receipt
       || entry.handle?.conversationId !== check.expectedConvId || !entry.handle.bytes.equals(check.bytes)) return false;
     // Verify the diagnostic conversation without replacing the last
     // generation's handle or its recovery state with a check-only turn.
@@ -237,22 +300,26 @@ export class ContinuationStore {
     const now = this.now(), prior = this.#entries.get(key);
     const { contents, ...context } = hostContext;
     const contextFieldHashes = fields(context), unsupportedMedia = media(hostContext);
-    const manual = prior?.syncPending === true;
-    const prefixMatches = prior && contents.length >= prior.prefixLength && matchesPrefix(contents, prior);
-    const suffixMatches = prefixMatches && deltaSafe(contents.slice(prior.prefixLength), prior.toolCalls);
-    if (prior && !manual) {
-      if (prior.status === 'blocked' && (prior.blockedReason !== 'history_changed' || !validHandle(prior.handle))) {
+    const initialize = prior?.initializePending === true;
+    const prefixMatches = prior && !initialize && contents.length >= prior.prefixLength && matchesPrefix(contents, prior);
+    const suffix = prefixMatches ? contents.slice(prior.prefixLength) : null;
+    const ordinaryDelta = suffix && deltaSafe(suffix, prior.toolCalls);
+    const hasHistoricalReply = suffix?.some(message => message.role === 'model'
+      && message.parts?.some(part => part.text !== undefined || part.functionCall));
+    const historicalGap = !ordinaryDelta && hasHistoricalReply === true && catchUpSafe(suffix, prior.toolCalls);
+    if (prior && !initialize) {
+      if (!canContinue(prior)) {
         fail(prior.blockedReason === 'unsupported_media' ? 'UNSUPPORTED_MEDIA_CONTINUATION' : 'CONTEXT_SYNC_REQUIRED');
       }
       if (unsupportedMedia) {
         this.#block(prior, 'unsupported_media'); fail('UNSUPPORTED_MEDIA_CONTINUATION');
       }
       const staged = prior.receipt && prior.prefixLength === prior.progress.syncedMessageCount;
-      if (!suffixMatches || (contents.length === prior.prefixLength && !staged)) {
+      if ((!ordinaryDelta && !historicalGap) || (!suffix.length && !staged)) {
         this.#block(prior, 'history_changed');
         const contextBlockReason = contents.length < prior.prefixLength ? 'short_history'
           : !prefixMatches ? 'prefix_mismatch'
-          : !suffixMatches ? 'unmatched_tool_result' : 'empty_delta';
+          : !ordinaryDelta && !historicalGap ? 'unmatched_tool_result' : 'empty_delta';
         throw Object.assign(new Error('CONTEXT_SYNC_REQUIRED'), {
           code: 'CONTEXT_SYNC_REQUIRED', status: 409, contextBlockReason,
           expectedHistoryMessages: prior.prefixLength, historyMessages: contents.length,
@@ -260,19 +327,20 @@ export class ContinuationStore {
       }
     }
     if (!prior && this.#entries.size >= this.maxEntries) fail('CONTINUATION_CAPACITY');
-    const reusable = prior && validHandle(prior.handle) && !unsupportedMedia;
-    const mode = manual ? reusable ? 'resynced' : 'full' : prior ? 'continued' : 'full';
-    const ticket = { mode, reason: manual ? 'manual_sync' : prior ? 'matched_history' : 'first_request' };
+    const catchUp = prior?.catchUpPending || historicalGap;
+    const mode = prior && !initialize ? 'continued' : 'full';
+    const ticket = { mode, reason: initialize ? 'manual_sync' : catchUp ? 'account_catch_up' : prior ? 'matched_history' : 'first_request' };
+    if (initialize) ticket.previousRemoteId = prior.handle?.conversationId ?? null;
     ticket.canStage = !unsupportedMedia;
-    if (mode !== 'full') ticket.continuation = { expectedConvId: prior.handle.conversationId, bytes: Buffer.from(prior.handle.bytes) };
-    if (mode === 'resynced') ticket.attachmentContents = copy(suffixMatches ? contents.slice(prior.prefixLength) : contents);
     if (mode === 'continued') {
+      ticket.continuation = { expectedConvId: prior.handle.conversationId, bytes: Buffer.from(prior.handle.bytes) };
+      ticket.hasHistoricalGap = historicalGap;
       ticket.stagedContext = Boolean(prior.receipt && prior.prefixLength === prior.progress.syncedMessageCount);
       ticket.deltaContext = {
         context: Object.fromEntries(Object.keys(context).filter(field => field === 'labels'
           || prior.contextFieldHashes[field] !== contextFieldHashes[field]).map(field => [field, copy(context[field])])),
         removedContextFields: Object.keys(prior.contextFieldHashes).filter(field => !Object.hasOwn(contextFieldHashes, field)),
-        contents: copy(contents.slice(prior.prefixLength)),
+        contents: copy(suffix),
       };
     }
     const entry = prior ? { ...prior } : {
@@ -281,7 +349,8 @@ export class ContinuationStore {
       createdAt: now, lastUsedAt: now, handle: null, progress: this.#safeProgress(key),
     };
     entry.model = model ?? entry.model; entry.thinking = thinking ?? entry.thinking;
-    entry.syncPending = false;
+    delete entry.catchUpPending;
+    delete entry.initializePending;
     this.#entries.set(key, entry);
     this.#pending.set(key, { ticket, entry, prior, contents: copy(contents), contextFieldHashes, media: unsupportedMedia });
     return ticket;
@@ -338,13 +407,13 @@ export class ContinuationStore {
     entry.semanticPrefixHash = semanticHistoryHash(staged ? pending.contents : [...pending.contents, assistant]);
     if (staged) entry.receipt = receipt;
     else if (ticket.mode !== 'continued') delete entry.receipt;
-    entry.toolCalls = calls; entry.status = 'mapped'; entry.blockedReason = null; entry.syncPending = false;
+    entry.toolCalls = calls; entry.status = 'mapped'; entry.blockedReason = null;
     return true;
   }
-  abort(ticket, { notSent = false } = {}) {
+  abort(ticket, { notSent = false, rejectedBeforeGeneration = false } = {}) {
     for (const [key, pending] of this.#pending) if (pending.ticket === ticket) {
       this.#pending.delete(key);
-      if (!notSent) this.#block(pending.entry, 'request_failed');
+      if (!notSent && !rejectedBeforeGeneration) this.#block(pending.entry, 'request_failed');
       else if (pending.prior) this.#entries.set(key, pending.prior);
       else this.#entries.delete(key);
       return;
@@ -353,16 +422,17 @@ export class ContinuationStore {
   getMapping({ accountId, conversationId, model, thinking }) {
     const key = scopeKey({ accountId, conversationId }), entry = this.#entries.get(key);
     const status = this.#pending.has(key) || this.#checking.has(key) ? 'busy' : entry?.status ?? 'unmapped';
-    const canCheckContext = status !== 'busy' && !entry?.syncPending && !!entry?.receipt
-      && validHandle(entry.handle) && (status !== 'blocked' || RECOVERABLE.has(entry.blockedReason));
+    const canCheckContext = status !== 'busy' && canCheckRemote(entry);
     return { accountId, conversationId, model: model ?? entry?.model, thinking: thinking ?? entry?.thinking,
       status, geminiConversationId: entry?.handle?.conversationId ?? null,
       turns: entry?.turns ?? 0, expiresAt: null,
-      ...(entry?.progress ?? this.#safeProgress(key)), syncPending: entry?.syncPending === true,
+      ...(entry?.progress ?? this.#safeProgress(key)), syncPending: false,
+      ...(entry?.initializePending ? { initializePending: true } : entry?.catchUpPending ? { catchUpPending: true } : {}),
       blockedReason: status === 'blocked' ? entry.blockedReason : null, requiresSync: status === 'blocked',
       ...(canCheckContext ? {
         canCheckContext: true,
         canAutoCheckContext: false,
+        contextCheckKind: entry.receipt ? 'receipt' : 'connection',
       } : {}),
       ...(entry?.blockedReason === 'unsupported_media' ? { nonReusableReason: 'media', lastGeminiConversationId: entry.handle?.conversationId ?? null } : {}),
     };
@@ -401,7 +471,7 @@ export class ContinuationStore {
   exportState() {
     return { version: 2, records: [...this.#entries.entries()].map(([key, entry]) => ({
       ...copy({ ...entry, handle: null }),
-      ...(this.#pending.has(key) ? { status: 'blocked', blockedReason: 'interrupted', syncPending: false } : {}),
+      ...(this.#pending.has(key) ? { status: 'blocked', blockedReason: 'interrupted' } : {}),
       handle: entry.handle ? { conversationId: entry.handle.conversationId, bytes: entry.handle.bytes.toString('base64') } : null,
     })) };
   }

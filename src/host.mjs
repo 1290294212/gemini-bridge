@@ -33,13 +33,13 @@ export function publicError(error) {
     NATIVE_QUOTA_EXHAUSTED: 'Gemini 账号当前额度不足，请查看窗口刷新时间。',
     NATIVE_QUOTA_INSUFFICIENT: 'Gemini 账号当前额度不足，请查看窗口刷新时间。',
     NATIVE_AUTH_REJECTED: 'Gemini 拒绝了当前账号授权，请检查账号状态。',
-    CONTINUATION_STALE_HANDLE: 'Gemini 会话续接已失效，已停止发送。请手动同步上下文或取消映射，不会自动全量初始化。',
+    CONTINUATION_STALE_HANDLE: 'Gemini 会话续接已失效。若要重新建立会话，请先取消映射。',
     CONTINUATION_BUSY: '同一会话的 Gemini 请求仍在执行，请等待完成。',
-    CONTEXT_SYNC_REQUIRED: '当前请求无法确认续接，未重发全量上下文。匹配的宿主历史可继续增量；历史已改变时请手动同步。',
-    CONTEXT_CHECK_FAILED: '未能核对远端上下文回执。原会话映射和已确认进度已保留。',
-    CONTEXT_CHECK_UNAVAILABLE: '当前映射没有可用于核对的远端回执。',
-    PROMPT_TOO_LARGE: '本次要发送的上下文超过限制。请缩小本轮输入，或检查是否已安排完整同步。',
-    UNSUPPORTED_MEDIA_CONTINUATION: '当前媒体无法确认续接，未自动重新初始化。请手动同步上下文。',
+    CONTEXT_SYNC_REQUIRED: '当前请求无法确认续接，已保留映射和同步进度。宿主历史恢复匹配后可继续增量。',
+    CONTEXT_CHECK_FAILED: '远端检查未通过，已保留原映射和同步进度。',
+    CONTEXT_CHECK_UNAVAILABLE: '当前映射缺少可用于检查的续接凭据。',
+    PROMPT_TOO_LARGE: '本次要发送的上下文超过限制。请缩小本轮输入。',
+    UNSUPPORTED_MEDIA_CONTINUATION: '当前媒体无法确认续接，已保留原映射。',
     CONTINUATION_CAPACITY: '本地会话映射容量已满，已停止新建，不会自动丢弃已有映射。',
     CONTINUATION_STORAGE_INVALID: '本地会话映射记录无法校验，已停止，未自动重新初始化。',
     CONTINUATION_STORAGE_FAILED: '本地会话映射保存失败，已停止发送。请检查本机存储后重试。',
@@ -73,7 +73,7 @@ function safeSession(value) {
     || !Number.isSafeInteger(value.fullBytes) || value.fullBytes < 0 || value.fullBytes > 256 * 1024 * 1024
     || !Number.isSafeInteger(value.wireBytes) || value.wireBytes < 0 || value.wireBytes > 4 * 1024 * 1024) return undefined;
   const reason = ['first_request', 'expired', 'context_changed', 'history_changed', 'media',
-    'matched_history', 'no_host_session', 'manual_sync'].includes(value.reason) ? value.reason : 'first_request';
+    'matched_history', 'account_catch_up', 'no_host_session', 'manual_sync'].includes(value.reason) ? value.reason : 'first_request';
   return { mode: value.mode, reason, reusable: value.reusable === true,
     fullBytes: value.fullBytes, wireBytes: value.wireBytes };
 }
@@ -101,13 +101,16 @@ function safeMapping({ accountId, conversationId, model, thinking }, value) {
     initializedAt: safeIso(value?.initializedAt), lastSyncedAt: safeIso(value?.lastSyncedAt),
     lastIncrementalAt: safeIso(value?.lastIncrementalAt), syncedMessageCount: safeCount(value?.syncedMessageCount),
     syncPending: live && remoteId !== null && value?.syncPending === true,
+    ...(live && remoteId !== null && value?.catchUpPending === true ? { catchUpPending: true } : {}),
+    ...(live && value?.initializePending === true ? { initializePending: true } : {}),
     ...(status === 'blocked' ? {
       requiresSync: true,
       blockedReason: ['history_changed', 'request_failed', 'invalid_handle', 'unsupported_media', 'interrupted', 'invalid_assistant', 'context_check_failed']
         .includes(value?.blockedReason) ? value.blockedReason : 'request_failed',
       syncPending: value?.syncPending === true,
     } : {}),
-    ...(value?.canCheckContext === true ? { canCheckContext: true, canAutoCheckContext: value.canAutoCheckContext === true } : {}),
+    ...(value?.canCheckContext === true ? { canCheckContext: true, canAutoCheckContext: value.canAutoCheckContext === true,
+      ...(['receipt', 'connection'].includes(value.contextCheckKind) ? { contextCheckKind: value.contextCheckKind } : {}) } : {}),
     ...(mediaProgress ? { nonReusableReason: 'media', lastGeminiConversationId: lastRemoteId } : {}) };
 }
 
@@ -363,7 +366,7 @@ export async function createHost({
       try { return await rpc[method](...args); }
       catch { throw fault('HOST_RPC_FAILED', 503); }
     }
-    async function status(cid) {
+    async function status(cid, { allowUnloaded = false } = {}) {
       try {
         const value = await rpc.getStatus(cid);
         if (![1, 2, 3, 4].includes(value)) return 'unknown';
@@ -372,11 +375,17 @@ export async function createHost({
           return 'idle';
         }
         return 'busy';
-      } catch { return 'unknown'; }
+      } catch (error) {
+        if (allowUnloaded && error?.code === 'HOST_CONVERSATION_NOT_FOUND' && !active.has(cid)) {
+          owned.delete(cid);
+          return 'idle';
+        }
+        return 'unknown';
+      }
     }
-    async function idle(cid) {
+    async function idle(cid, options) {
       if (active.get(cid)) throw fault('HOST_BUSY', 409);
-      const current = await status(cid);
+      const current = await status(cid, options);
       if (current !== 'idle') {
         throw fault(current === 'busy' ? 'HOST_BUSY' : 'HOST_STATUS_UNKNOWN', 409);
       }
@@ -396,15 +405,18 @@ export async function createHost({
       if (summary.status !== 1) throw fault('HOST_STATUS_UNKNOWN', 409);
     }
     async function allIdle(currentCid = null) {
+      if (active.size) throw fault('HOST_BUSY', 409);
       const visible = await loadedSummaries();
-      // Persisted selections are not ownership of a currently loaded host turn.
-      const ids = new Set([...owned, ...active.keys()]);
+      const ids = new Set();
       if (currentCid) ids.add(currentCid);
       for (const summary of visible) {
         ids.add(summary.conversationId);
         summaryIdle(summary);
       }
       for (const id of ids) await idle(id);
+      // An old owned conversation can be unloaded. Only an explicit host
+      // NotFound outside the current and visible set retires this ownership.
+      for (const id of owned) if (!ids.has(id)) await idle(id, { allowUnloaded: true });
     }
     async function account(id, requireReady = true) {
       const found = (await accounts.list()).find(value => value.id === id);
@@ -715,11 +727,34 @@ export async function createHost({
             throw error;
           } finally { active.delete(conversationId); }
           return;
+        }
+        if (operation === 'initialize') {
+          if (typeof gemini.requestContextInitialization !== 'function') throw fault('MAPPING_NOT_FOUND', 409);
+          if (!mapping.initializePending) {
+            const target = { ...query, geminiConversationId };
+            gemini.requestContextInitialization(target);
+            try { await gemini.flushContinuations?.(); }
+            catch (error) {
+              gemini.requestContextInitialization(target, { pending: false });
+              throw error;
+            }
+          }
         } else if (operation === 'sync') {
-          if (typeof gemini.requestContextSync !== 'function') throw fault('MAPPING_NOT_FOUND', 409);
-          gemini.requestContextSync({ ...query, geminiConversationId });
-        } else gemini.clearContinuations?.(query);
-        await gemini.flushContinuations?.();
+          if (mapping.initializePending) throw fault('MAPPING_CHANGED', 409);
+          if (typeof gemini.requestContextCatchUp !== 'function') throw fault('MAPPING_NOT_FOUND', 409);
+          if (!mapping.catchUpPending) {
+            const target = { ...query, geminiConversationId };
+            gemini.requestContextCatchUp(target);
+            try { await gemini.flushContinuations?.(); }
+            catch (error) {
+              gemini.requestContextCatchUp(target, { pending: false });
+              throw error;
+            }
+          }
+        } else {
+          gemini.clearContinuations?.(query);
+          await gemini.flushContinuations?.();
+        }
         const key = scope(expected.accountId, conversationId);
         circuits.delete(key);
         errors.delete(key);
@@ -761,12 +796,32 @@ export async function createHost({
           await allIdle(conversationId);
           gemini.revokePendingContinuations?.();
           const previous = defaultBinding;
+          const switchedAccount = previous && previous.accountId !== binding.accountId && conversationId;
+          const target = switchedAccount ? gemini.getMapping?.({ ...binding, conversationId }) : null;
+          const catchUp = target?.geminiConversationId && typeof gemini.requestContextCatchUp === 'function'
+            && (target.status === 'mapped' || target.blockedReason === 'history_changed') && {
+            ...binding, conversationId, geminiConversationId: target.geminiConversationId,
+          };
+          const catchUpChanged = catchUp && !target.catchUpPending;
+          if (catchUpChanged) gemini.requestContextCatchUp(catchUp);
           defaultBinding = { ...binding, revision: (previous?.revision ?? 0) + 1 };
           bindings.clear();
-          try { await persist(); }
+          try {
+            if (catchUpChanged) await gemini.flushContinuations?.();
+            await persist();
+          }
           catch (error) {
             defaultBinding = previous;
+            if (catchUpChanged) {
+              gemini.requestContextCatchUp(catchUp, { pending: false });
+              await gemini.flushContinuations?.();
+            }
             throw error;
+          }
+          if (catchUp) {
+            const key = scope(binding.accountId, conversationId);
+            circuits.delete(key);
+            errors.delete(key);
           }
         });
         return state({ conversationId });
@@ -786,6 +841,10 @@ export async function createHost({
       },
       async resetMapping(input) { return changeMapping(input, 'reset'); },
       async syncContext(input) { return changeMapping(input, 'sync'); },
+      async initializeContext(input) {
+        if (input?.confirmed !== true) throw fault('INVALID_REQUEST');
+        return changeMapping(input, 'initialize');
+      },
       async checkContext(input) { return changeMapping(input, 'check'); },
       async retry({ conversationId = null } = {}) {
         if (conversationId !== null) conversationId = cidValue(conversationId);
@@ -806,7 +865,7 @@ export async function createHost({
             await gemini.flushContinuations?.();
             if (conversationId) {
               const mapping = gemini.getMapping?.({ ...defaultBinding, conversationId });
-              if (mapping?.status === 'blocked' && !mapping.syncPending && !mapping.canAutoCheckContext) {
+              if (mapping?.status === 'blocked' && !mapping.canAutoCheckContext) {
                 throw fault('CONTEXT_SYNC_REQUIRED', 409);
               }
             }

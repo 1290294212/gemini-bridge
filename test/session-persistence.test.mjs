@@ -42,6 +42,62 @@ async function fixture(t, storeOptions = {}) {
 const filenames = async directory => (await fs.readdir(directory)).filter(name => name.endsWith('.json'));
 const reopen = dataDir => createPersistentContinuationStore({ dataDir });
 
+test('queued account catch-up survives restart without storing any of the missing messages', async t => {
+  const { dataDir, directory, store } = await fixture(t);
+  const base = request(), latest = next(base);
+  commit(store, base);
+  latest.hostContext.contents.push(
+    { role: 'model', parts: [{ text: 'Catch-up-only private reply.' }] },
+    { role: 'user', parts: [{ text: 'Pick up the next task.' }] },
+  );
+  store.markCatchUp({ ...base, geminiConversationId: 'remote-one' });
+  await store.flush();
+  const [file] = await filenames(directory);
+  assert.doesNotMatch(await fs.readFile(path.join(directory, file), 'utf8'), /Catch-up-only|private source/);
+  const restored = await reopen(dataDir);
+  const ticket = restored.begin(latest);
+  assert.equal(ticket.reason, 'account_catch_up');
+  assert.deepEqual(ticket.deltaContext.contents, latest.hostContext.contents.slice(2));
+});
+
+test('legacy queued full sync is consumed as an incremental intent after upgrade', async t => {
+  const { dataDir, directory, store } = await fixture(t);
+  const base = request();
+  commit(store, base);
+  await store.flush();
+  const [name] = await filenames(directory);
+  const filename = path.join(directory, name);
+  const legacy = JSON.parse(await fs.readFile(filename, 'utf8'));
+  legacy.checkpoint.syncPending = true;
+  await fs.writeFile(filename, JSON.stringify(legacy));
+  const restored = await reopen(dataDir);
+  const progress = restored.getMapping(base);
+  assert.equal(progress.syncPending, false);
+  assert.equal(progress.catchUpPending, true);
+  const latest = next(base);
+  const ticket = restored.begin(latest);
+  assert.equal(ticket.mode, 'continued');
+  assert.deepEqual(ticket.deltaContext.contents, latest.hostContext.contents.slice(-1));
+  assert.equal(ticket.continuation.expectedConvId, 'remote-one');
+});
+
+test('explicit initialization survives restart and restores the previous checkpoint when preflight aborts', async t => {
+  const { dataDir, store } = await fixture(t);
+  const base = request(), scope = { ...base, geminiConversationId: 'remote-one' };
+  commit(store, base);
+  store.markInitialization(scope);
+  await store.flush();
+  const restored = await reopen(dataDir);
+  const before = restored.getMapping(base);
+  assert.equal(before.initializePending, true);
+  const ticket = restored.begin(next(base));
+  assert.equal(ticket.mode, 'full');
+  assert.equal(ticket.reason, 'manual_sync');
+  assert.equal(ticket.continuation, undefined);
+  restored.abort(ticket, { notSent: true });
+  assert.deepEqual(restored.getMapping(base), before);
+});
+
 test('private session checkpoints restore the same remote conversation and omit source content', async t => {
   const { dataDir, directory, store } = await fixture(t);
   const base = request();
@@ -67,7 +123,7 @@ test('private session checkpoints restore the same remote conversation and omit 
   }
 });
 
-test('pending checkpoint restart blocks automatic replay and supports an explicit sync', async t => {
+test('pending checkpoint restart blocks automatic replay and supports an explicit reset', async t => {
   const { dataDir, store } = await fixture(t);
   const base = request();
   store.begin(base);
@@ -77,8 +133,9 @@ test('pending checkpoint restart blocks automatic replay and supports an explici
   assert.equal(mapping.status, 'blocked');
   assert.equal(mapping.requiresSync, true);
   assert.throws(() => restored.begin(base), { code: 'CONTEXT_SYNC_REQUIRED' });
-  restored.markPending({ ...base, geminiConversationId: null });
-  assert.ok(['full', 'resynced'].includes(restored.begin(base).mode));
+  assert.throws(() => restored.markCatchUp({ ...base, geminiConversationId: null }), { code: 'CONTEXT_SYNC_REQUIRED' });
+  restored.invalidate(base);
+  assert.equal(restored.begin(base).mode, 'full');
 });
 
 test('explicit reset removes only its account and host scope from disk', async t => {

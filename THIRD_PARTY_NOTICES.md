@@ -45,6 +45,9 @@ are copied. Each `VENDORED.json` lists the copied source files.
   thinking, wire completion, or tool validation. `src/gateway/native-transport.mjs`
   adds final UTF-8 prompt byte length to the existing `transport_open` diagnostic
   event so request logs measure the text actually sent after image preparation.
+- The provider marks explicit quota rejections that arrive before any observed
+  generation. The bridge uses this internal signal to preserve its last
+  confirmed checkpoint.
 
 ## Antigravity add model
 
@@ -84,7 +87,8 @@ The prefix checker accepts either the exact emitted native assistant content or
 that content with the host's observed fixed `skip_thought_signature_validator`
 annotation on function-call parts. It does not ignore arbitrary thought
 signatures, rewrite arguments, or change tool identities. Native tool outcomes
-may use the host's `model` role only when linked to the prior offered call.
+may use the host's `model` role when linked to the prior offered call. Account
+catch-up also validates complete historical call/result pairs in the suffix.
 The observed per-request labels `last_execution_id`, `request_id`, and
 `last_step_index` are excluded from the static signature and forwarded intact
 in each delta. Other non-history context changes are sent as explicit field

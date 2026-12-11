@@ -16,7 +16,7 @@
         <img class="mark" src="/logo.svg" alt="" width="26" height="26" aria-hidden="true">
         <div class="brand-title">
           <h1>Gemini Bridge for Antigravity</h1>
-          <span class="badge">v1.4.0</span>
+          <span class="badge">v1.4.1</span>
           <button id="check-updates" class="subtle" type="button">检查更新</button>
           <a id="download-update" hidden target="_blank" rel="noopener noreferrer">下载更新</a>
         </div>
@@ -153,7 +153,11 @@
           <div><dt>同步进度</dt><dd id="mapping-progress">尚未同步</dd></div>
         </dl>
         <p id="mapping-help" class="hint" aria-live="polite">下次发送时创建并完整初始化。</p>
-        <button id="check-context" class="subtle" type="button" hidden disabled>检查远端上下文</button>
+        <div class="context-actions">
+          <button id="check-context" class="subtle" type="button" hidden disabled>检查远端上下文</button>
+          <button id="initialize-context" class="danger" type="button" hidden disabled>初始化远端上下文</button>
+        </div>
+        <p id="context-check-hint" class="hint" hidden></p>
       </section>
     </div>
 
@@ -237,6 +241,15 @@
     <div class="actions">
       <button id="confirm-remove" class="danger" type="button">移除账号</button>
       <button id="cancel-remove" type="button">取消</button>
+    </div>
+  </dialog>
+  <dialog id="initialize-context-dialog" aria-labelledby="initialize-context-title" aria-describedby="initialize-context-warning">
+    <h2 id="initialize-context-title">初始化远端上下文</h2>
+    <p id="initialize-context-warning">下一次发送会在新的 Gemini 会话中重新建立上下文，完整发送 Antigravity 的最新历史，即使原会话仍可增量续接。旧会话会退出当前映射，其聊天记录会保留。</p>
+    <p class="muted">全量同步可能消耗大量额度。如果上下文正确，继续使用增量即可。</p>
+    <div class="actions">
+      <button id="cancel-initialize-context" type="button" autofocus>取消</button>
+      <button id="confirm-initialize-context" class="danger" type="button">确认初始化</button>
     </div>
   </dialog>
 </body>
