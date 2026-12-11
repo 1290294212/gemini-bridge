@@ -185,7 +185,7 @@ async function parentCommand(parentPid, platform, runCommand) {
       const query = `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-CimInstance -ClassName Win32_Process -Filter 'ProcessId = ${pid}' -ErrorAction Stop | Select-Object Name,ParentProcessId,CommandLine | ConvertTo-Json -Compress`;
       const { stdout } = await runCommand(powershell,
         ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', query],
-        { ...options, windowsHide: true, timeout: 5000 });
+        { ...options, windowsHide: true, timeout: 15000 });
       const processInfo = JSON.parse(stdout.trim());
       const name = processInfo?.Name;
       if (typeof name !== 'string') break;

@@ -4,7 +4,8 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import http2 from 'node:http2';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
 import { once } from 'node:events';
 import { createHost, discoverNativeUrl, publicError } from '../src/host.mjs';
 import { ContinuationStore } from '../src/continuation.mjs';
@@ -87,7 +88,19 @@ test('discovers the endpoint from a real process on the current operating system
     if (directory) await fs.rm(directory, { recursive: true, force: true, maxRetries: 5 });
   });
   await once(child.stdout, 'data');
-  assert.equal(await discoverNativeUrl({ parentPid: child.pid }), nativeUrl);
+  let queryResult;
+  const run = promisify(execFile);
+  const discovered = await discoverNativeUrl({ parentPid: child.pid, async runCommand(file, args, options) {
+    try {
+      const result = await run(file, args, options);
+      queryResult = result.stdout.trim();
+      return result;
+    } catch (error) {
+      queryResult = JSON.stringify({ code: error.code, signal: error.signal, killed: error.killed, stderr: error.stderr });
+      throw error;
+    }
+  } }).catch(error => { throw new Error(`${error.code}: fixture process query result ${queryResult}`); });
+  assert.equal(discovered, nativeUrl);
 });
 
 test('native endpoint discovery retains Unix lookup and rejects missing or foreign endpoints', async () => {
