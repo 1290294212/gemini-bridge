@@ -1,0 +1,129 @@
+import { createHash } from 'node:crypto';
+import { MAX_CONTINUATION_BYTES, MAX_CONVERSATION_ID_LENGTH } from '../vendor/gemini-app2api/src/gateway/native-response-limits.mjs';
+
+// Object key order is irrelevant; array order, text, types, IDs and all fields are exact.
+const canonical = value => Array.isArray(value) ? '[' + value.map(canonical).join(',') + ']'
+  : value !== null && typeof value === 'object'
+    ? '{' + Object.keys(value).sort().map(key => JSON.stringify(key) + ':' + canonical(value[key])).join(',') + '}'
+    : JSON.stringify(value);
+const hash = value => createHash('sha256').update(canonical(value)).digest('hex');
+const copy = value => JSON.parse(JSON.stringify(value));
+const HOST_VALIDATOR_ANNOTATION = 'c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I=';
+function hostAnnotated(assistant) {
+  const projected = copy(assistant);
+  for (const part of projected.parts) {
+    if (part.functionCall && !Object.hasOwn(part, 'thoughtSignature')) part.thoughtSignature = HOST_VALIDATOR_ANNOTATION;
+  }
+  return projected;
+}
+function deltaSafe(messages, toolCalls) {
+  const seen = new Set();
+  return messages.every(message => {
+    const role = message.role ?? 'user';
+    if (!['user', 'model'].includes(role) || !message.parts?.length) return false;
+    return message.parts.every(part => {
+      const response = part.functionResponse;
+      if (!response) return role === 'user' && !part.functionCall;
+      if (Object.keys(part).some(key => key !== 'functionResponse')
+        || !toolCalls.some(call => call.id === response.id && call.name === response.name) || seen.has(response.id)) return false;
+      seen.add(response.id);
+      return true;
+    });
+  });
+}
+const media = value => value && typeof value === 'object' && (Object.hasOwn(value, 'inlineData')
+  || Object.hasOwn(value, 'fileData') || Object.values(value).some(media));
+const validHandle = handle => typeof handle?.conversationId === 'string' && handle.conversationId.length > 0
+  && handle.conversationId.length <= MAX_CONVERSATION_ID_LENGTH && Buffer.isBuffer(handle.bytes)
+  && handle.bytes.length > 0 && handle.bytes.length <= MAX_CONTINUATION_BYTES;
+const busy = () => { throw Object.assign(new Error('CONTINUATION_BUSY'), { code: 'CONTINUATION_BUSY', status: 409 }); };
+
+/** RAM-only single-head cursors. No prompt, history or token is persisted to disk. */
+export class ContinuationStore {
+  #entries = new Map();
+  #pending = new Map();
+  constructor({ now = Date.now, maxEntries = 64, idleTtlMs = 20 * 60_000,
+    maxAgeMs = 60 * 60_000, maxTurns = 64 } = {}) {
+    for (const value of [maxEntries, idleTtlMs, maxAgeMs, maxTurns]) {
+      if (!Number.isSafeInteger(value) || value < 1) throw new TypeError('Invalid continuation limit');
+    }
+    this.now = now;
+    this.maxEntries = maxEntries;
+    this.idleTtlMs = idleTtlMs;
+    this.maxAgeMs = maxAgeMs;
+    this.maxTurns = maxTurns;
+  }
+  begin({ accountId, conversationId, model, thinking, hostContext }) {
+    const key = hash([accountId, conversationId, model, thinking]);
+    if (this.#pending.has(key)) busy();
+    const now = this.now(), prior = this.#entries.get(key);
+    this.#entries.delete(key); // A cursor is consumed once; errors cannot reuse a possibly advanced head.
+    const { contents, ...context } = hostContext;
+    const comparable = copy(context);
+    // Observed per-request bookkeeping is forwarded in each delta, never silently omitted.
+    if (comparable.labels) {
+      for (const key of ['last_execution_id', 'request_id', 'last_step_index']) delete comparable.labels[key];
+    }
+    const contextHash = hash(comparable), unsupportedMedia = media(hostContext);
+    let reason = !prior ? 'first_request'
+      : now - prior.lastUsedAt >= this.idleTtlMs || now - prior.createdAt >= this.maxAgeMs
+        || prior.turns >= this.maxTurns ? 'expired'
+      : prior.contextHash !== contextHash ? 'context_changed'
+      : contents.length <= prior.prefixLength
+        || !prior.prefixHashes.includes(hash(contents.slice(0, prior.prefixLength)))
+        || !deltaSafe(contents.slice(prior.prefixLength), prior.toolCalls) ? 'history_changed'
+      : null;
+    if (unsupportedMedia) reason = 'media';
+    const ticket = {
+      mode: reason ? 'full' : 'continued', reason: reason ?? 'matched_history',
+      ...(reason ? {} : {
+        continuation: { expectedConvId: prior.handle.conversationId, bytes: Buffer.from(prior.handle.bytes) },
+        deltaContext: { context: context.labels ? { labels: copy(context.labels) } : {},
+          contents: copy(contents.slice(prior.prefixLength)) },
+      }),
+    };
+    if (unsupportedMedia) return ticket;
+    // Pending calls are never evicted to make room for another request.
+    while (this.#entries.size + this.#pending.size >= this.maxEntries && this.#entries.size) {
+      this.#entries.delete(this.#entries.keys().next().value);
+    }
+    if (this.#pending.size >= this.maxEntries) busy();
+    this.#pending.set(key, {
+      ticket, accountId, conversationId, contextHash, contents,
+      createdAt: reason ? now : prior.createdAt, turns: reason ? 1 : prior.turns + 1,
+    });
+    return ticket;
+  }
+  commit(ticket, { handle, assistant }) {
+    const found = [...this.#pending.entries()].find(([, entry]) => entry.ticket === ticket);
+    if (!found) return false;
+    const [key, pending] = found;
+    this.#pending.delete(key);
+    if (!validHandle(handle) || assistant?.role !== 'model' || !Array.isArray(assistant.parts)
+      || ticket.mode === 'continued' && handle.conversationId !== ticket.continuation.expectedConvId) return false;
+    this.#entries.set(key, {
+      accountId: pending.accountId, conversationId: pending.conversationId,
+      contextHash: pending.contextHash, prefixLength: pending.contents.length + 1,
+      prefixHashes: [...new Set([hash([...pending.contents, assistant]),
+        hash([...pending.contents, hostAnnotated(assistant)])])],
+      toolCalls: assistant.parts.filter(part => part.functionCall)
+        .map(part => ({ id: part.functionCall.id, name: part.functionCall.name })),
+      turns: pending.turns,
+      createdAt: pending.createdAt, lastUsedAt: this.now(),
+      handle: { conversationId: handle.conversationId, bytes: Buffer.from(handle.bytes) },
+    });
+    return true;
+  }
+  abort(ticket) {
+    for (const [key, entry] of this.#pending) if (entry.ticket === ticket) this.#pending.delete(key);
+  }
+  invalidate({ accountId, conversationId } = {}) {
+    for (const collection of [this.#entries, this.#pending]) {
+      for (const [key, entry] of collection) {
+        if ((accountId === undefined || entry.accountId === accountId)
+          && (conversationId === undefined || entry.conversationId === conversationId)) collection.delete(key);
+      }
+    }
+  }
+  clear() { this.#entries.clear(); this.#pending.clear(); }
+}

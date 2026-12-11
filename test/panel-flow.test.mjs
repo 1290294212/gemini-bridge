@@ -207,6 +207,17 @@ test('circuit banner and busy banner surface top-level retry and cancel controls
   assert.equal(busyPage.get('apply-selection').disabled, true);
 });
 
+test('recent response distinguishes continuation and full replay without claiming token savings', async () => {
+  const recent = { model: 'gemini-neon', at: '2026-12-11T03:00:00Z', toolNames: [],
+    session: { mode: 'continued', reusable: true, fullBytes: 10000, wireBytes: 750 } };
+  const continued = await panel({ lastReply: recent });
+  assert.match(continued.get('activity').textContent, /会话续接/);
+  assert.match(continued.get('activity').textContent, /提示文本减少 93%/);
+  assert.doesNotMatch(continued.get('activity').textContent, /节省额度|省.*token/i);
+  const full = await panel({ lastReply: { ...recent, session: { ...recent.session, mode: 'full' } } });
+  assert.match(full.get('activity').textContent, /完整上下文/);
+});
+
 test('tabs default to accounts, switch cleanly, dirty badge tracks draft edits, and takeover indicator reflects live mode', async () => {
   const page = await panel();
   assert.equal(page.get('panel-accounts').hidden, false);

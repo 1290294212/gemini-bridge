@@ -60,6 +60,25 @@ Both copies add a generated `VENDORED.json` source manifest. No upstream
 `node_modules`, tests, state directories, private files, or absolute development
 paths are packaged.
 
+## Session continuation
+
+The adapter uses the pinned provider's existing per-turn `captureContinuation`,
+`continuation`, and `wireMessages` interfaces. `src/continuation.mjs` adds a
+bounded, process-local cursor store scoped to the host conversation, account,
+model and thinking level; it does not enable the provider constructor's
+unsupported global `continuation` switch. Only strictly validated replies seed
+new handles. Historical prefix changes invalidate a cursor and generation
+failures are never automatically replayed.
+
+The prefix checker accepts either the exact emitted native assistant content or
+that content with the host's observed fixed `skip_thought_signature_validator`
+annotation on function-call parts. It does not ignore arbitrary thought
+signatures, rewrite arguments, or change tool identities. Native tool outcomes
+may use the host's `model` role only when linked to the prior offered call.
+The observed per-request labels `last_execution_id`, `request_id`, and
+`last_step_index` are excluded from the static signature and forwarded intact
+in each delta. Other metadata changes force full context synchronization.
+
 ## Adapter compatibility note
 
 `src/gemini.mjs` serializes the complete host context and converted tool schemas

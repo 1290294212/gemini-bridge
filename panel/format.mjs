@@ -53,6 +53,8 @@ const errors = {
   RETRY_REQUIRED: '上次请求失败，确认空闲后请点击“允许重试”，再发送消息。',
   BACKEND_RETRY_REQUIRED: '上次请求失败，确认空闲后请点击“允许重试”，再发送消息。',
   BACKEND_FAILED: '连接 Gemini 时发生错误，本次已停止，请检查账号和网络状态。',
+  CONTINUATION_STALE_HANDLE: 'Gemini 续接已失效。在面板允许重试后，下一次将用完整上下文重新建立会话。',
+  CONTINUATION_BUSY: '同一 Gemini 会话仍在请求中，请等待完成。',
   TOO_MANY_LOGINS: '已有多个授权窗口，请先完成或取消。',
   LOGIN_ALREADY_USED: '这个授权流程已完成或失效，请重新开始。',
   LOGIN_TIMEOUT: '授权链接已过期，请重新开始。',

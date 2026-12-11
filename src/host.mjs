@@ -38,7 +38,7 @@ const PUBLIC_CODES = new Set(`
   THINKING_MODE_MISMATCH INVALID_TOOL_JSON PROMPT_TOO_LARGE OAUTH_REFRESH_FAILED
   UNSUPPORTED_TOOL_CHOICE INVALID_ASSISTANT_MESSAGE TOOL_CHOICE_MISMATCH
   UNEXPECTED_PROVIDER_TOOL_CALL ADMIN_TOKEN_REQUIRED ADMIN_CONFIG_INVALID
-  ADMIN_PRELOAD_UNAVAILABLE
+  ADMIN_PRELOAD_UNAVAILABLE CONTINUATION_BUSY CONTINUATION_STALE_HANDLE
 `.trim().split(/\s+/));
 
 export function publicError(error) {
@@ -52,6 +52,8 @@ export function publicError(error) {
     BINDING_REQUIRED: '请先为当前会话选择账号和模型。',
     BACKEND_RETRY_REQUIRED: '上次请求失败，自动重试已暂停。请在 Gemini Bridge for Antigravity 面板点击“允许重试”，再回到对话框继续。',
     NATIVE_TURN_TIMEOUT: 'Gemini 请求超时，未收到完整回复。请在 Gemini Bridge for Antigravity 面板检查状态。',
+    CONTINUATION_STALE_HANDLE: 'Gemini 会话续接已失效。请在面板允许重试，下一次将用完整上下文重新建立会话。',
+    CONTINUATION_BUSY: '同一会话的 Gemini 请求仍在执行，请等待完成。',
     UNAUTHORIZED: '管理请求未通过认证。',
   };
   const causeCode = code === 'BACKEND_RETRY_REQUIRED' && PUBLIC_CODES.has(error?.causeCode)
@@ -69,6 +71,16 @@ export function json(res, status, value) {
     'cache-control': 'no-store', 'x-content-type-options': 'nosniff',
   });
   res.end(JSON.stringify(value));
+}
+
+function safeSession(value) {
+  if (!value || !['full', 'continued'].includes(value.mode)
+    || !Number.isSafeInteger(value.fullBytes) || value.fullBytes < 0 || value.fullBytes > 4 * 1024 * 1024
+    || !Number.isSafeInteger(value.wireBytes) || value.wireBytes < 0 || value.wireBytes > 4 * 1024 * 1024) return undefined;
+  const reason = ['first_request', 'expired', 'context_changed', 'history_changed', 'media',
+    'matched_history', 'no_host_session'].includes(value.reason) ? value.reason : 'first_request';
+  return { mode: value.mode, reason, reusable: value.reusable === true,
+    fullBytes: value.fullBytes, wireBytes: value.wireBytes };
 }
 
 export async function readJson(req, max = 65536) {
@@ -463,6 +475,7 @@ export async function createHost({
           });
           await checkUnlocked(binding.accountId);
           await account(binding.accountId);
+          ensureOpen();
           assertConnected();
           if (active.get(cid)) throw fault('HOST_BUSY', 409);
           controller = new AbortController();
@@ -474,11 +487,12 @@ export async function createHost({
         try {
           assertConnected();
           result = await gemini.generate(binding.accountId, body.request, {
-            model: binding.model, thinking: binding.thinking,
+            model: binding.model, thinking: binding.thinking, conversationId: cid,
             signal: AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs)]),
           });
           if (controller.signal.aborted) throw fault('REQUEST_ABORTED', 499);
         } catch (error) {
+          gemini.clearContinuations?.({ conversationId: cid });
           circuits.add(cid);
           const code = PUBLIC_CODES.has(error?.code) ? error.code
             : controller.signal.aborted ? 'REQUEST_ABORTED' : 'BACKEND_FAILED';
@@ -492,6 +506,7 @@ export async function createHost({
         replies.set(cid, {
           source: 'gemini', accountId: binding.accountId, model: result.model,
           at: new Date(now()).toISOString(), toolNames, conversationId: cid,
+          ...(safeSession(result.session) ? { session: safeSession(result.session) } : {}),
         });
         errors.delete(cid);
         const envelope = { response: result.response, traceId: '', metadata: {} };
@@ -531,6 +546,7 @@ export async function createHost({
             await accounts.getAccessToken(binding.accountId);
           }
           await allIdle(conversationId);
+          gemini.clearContinuations?.();
           await invoke('setEndpoint', next ? proxyUrl : nativeUrl);
           enabled = next;
           restoreStatus = next ? 'routed' : 'restored';
@@ -547,6 +563,7 @@ export async function createHost({
           await accounts.getAccessToken(binding.accountId);
           // Token refresh can await network I/O. Recheck host idle after it completes.
           await allIdle(conversationId);
+          gemini.clearContinuations?.();
           const previous = defaultBinding;
           defaultBinding = { ...binding, revision: (previous?.revision ?? 0) + 1 };
           bindings.clear();
@@ -563,6 +580,7 @@ export async function createHost({
         await serialize(async () => {
           await checkUnlocked(binding.accountId);
           await account(binding.accountId);
+          gemini.clearContinuations?.();
           const previous = defaultBinding;
           defaultBinding = { ...binding, revision: (previous?.revision ?? 0) + 1 };
           try { await persist(); }
@@ -585,6 +603,7 @@ export async function createHost({
           for (const id of checkIds) await idle(id);
           circuits.clear();
           errors.clear();
+          gemini.clearContinuations?.();
         });
         return state({ conversationId });
       },
@@ -595,6 +614,7 @@ export async function createHost({
           if (!targets.length) throw fault('BINDING_REQUIRED', 409);
           let rpcError = null;
           for (const cid of targets) {
+            gemini.clearContinuations?.({ conversationId: cid });
             try { await invoke('cancel', cid); }
             catch (error) { rpcError ??= error; }
             finally { active.get(cid)?.controller.abort(); }
@@ -610,6 +630,7 @@ export async function createHost({
             await checkUnlocked(id);
             await account(id, false);
             await referencesIdle(id);
+            gemini.clearContinuations?.({ accountId: id });
             locks.set(id, 'starting');
           }
           try {
@@ -651,6 +672,7 @@ export async function createHost({
         return serialize(async () => {
           await checkUnlocked(accountId);
           await referencesIdle(accountId);
+          gemini.clearContinuations?.({ accountId });
           locks.set(accountId, 'remove');
           try {
             const result = await accounts.remove(accountId);
@@ -673,8 +695,10 @@ export async function createHost({
       close() {
         if (closePromise) return closePromise;
         closing = true;
+        gemini.clearContinuations?.();
         closePromise = (async () => {
           await tail;
+          gemini.clearContinuations?.();
           const cancellation = [];
           for (const cid of owned) {
             if (active.has(cid) || await status(cid) !== 'idle') {
@@ -697,6 +721,7 @@ export async function createHost({
             setTimeout(() => proxy.closeAllConnections?.(), 100).unref();
           });
           await accounts.close().catch(() => {});
+          gemini.clearContinuations?.();
           await unlock();
           return { restoreStatus, cancellation };
         })();

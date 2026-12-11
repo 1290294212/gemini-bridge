@@ -251,7 +251,13 @@ function renderState() {
     $('activity-origin').className = 'badge badge-ok';
     const recent = state.lastReply;
     const toolsText = recent.toolNames?.length ? ` · 调用 ${recent.toolNames.length} 项原生工具` : '';
-    $('activity').textContent = `${modelName(recent.model)} · ${date(recent.at || recent.completedAt || recent.timestamp)} · 已通过响应校验${toolsText}`;
+    const session = recent.session;
+    const reduction = session?.fullBytes > 0
+      ? Math.round(100 * Math.max(0, 1 - session.wireBytes / session.fullBytes)) : 0;
+    const sessionText = session?.mode === 'continued'
+      ? ` · 会话续接 · 提示文本减少 ${reduction}%`
+      : session?.mode === 'full' ? ' · 完整上下文' : '';
+    $('activity').textContent = `${modelName(recent.model)} · ${date(recent.at || recent.completedAt || recent.timestamp)} · 已通过响应校验${toolsText}${sessionText}`;
   } else {
     $('activity-origin').textContent = '尚无请求';
     $('activity-origin').className = 'badge';

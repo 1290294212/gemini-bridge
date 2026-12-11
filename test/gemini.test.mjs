@@ -51,6 +51,76 @@ function fake(result = complete()) {
   const provider = { async runTurn(...input) { seen.push(input); return result; } };
   return { seen, gemini: createGemini({ getAccessToken: async () => 'injected-fixture-token', provider }) };
 }
+const sessionHandle = () => ({ conversationId: 'private-remote-conversation', bytes: Buffer.from('private-opaque-handle') });
+const followedBy = (input, response, text = 'Continue without repeating the original history.') => ({
+  ...structuredClone(input), contents: [...structuredClone(input.contents),
+    structuredClone(response.candidates[0].content), { role: 'user', parts: [{ text }] }],
+});
+test('same host conversation continues with only new contents and captures fresh handles', async () => {
+  const { gemini, seen } = fake(complete(undefined, { continuationHandle: sessionHandle() }));
+  const input = body(), options = { conversationId: 'host-one' };
+  const first = await gemini.generate('a', input, options);
+  const second = await gemini.generate('a', followedBy(input, first.response), options);
+  assert.equal(seen[0][3].captureContinuation, true);
+  assert.equal(seen[0][3].continuation, undefined);
+  assert.equal(seen[1][3].continuation.expectedConvId, 'private-remote-conversation');
+  assert.equal(seen[1][3].wireMessages.length, 1);
+  const wire = seen[1][3].wireMessages[0];
+  assert.equal(wire.role, 'user');
+  assert.match(wire.content, /HOST_CONTEXT_DELTA/);
+  assert.doesNotMatch(wire.content, /FULL SYSTEM|first task|real previous result/);
+  assert.equal(second.session.mode, 'continued');
+  assert.ok(second.session.wireBytes < second.session.fullBytes);
+  assert.ok(!JSON.stringify(second).includes('private-opaque-handle'));
+  assert.ok(!JSON.stringify(second).includes('private-remote-conversation'));
+});
+test('invalid assistant JSON never commits an apparently complete continuation handle', async () => {
+  const seen = [];
+  const provider = { async runTurn(...args) {
+    seen.push(args);
+    return complete(undefined, { continuationHandle: sessionHandle(), ...(seen.length === 1 ? { content: 'invalid JSON' } : {}) });
+  } };
+  const gemini = createGemini({ getAccessToken: async () => 'fixture', provider }), input = body();
+  await assert.rejects(gemini.generate('a', input, { conversationId: 'host-one' }), code('INVALID_TOOL_JSON'));
+  assert.equal(seen[0][3].captureContinuation, true);
+  await gemini.generate('a', input, { conversationId: 'host-one' });
+  assert.equal(seen[1][3].continuation, undefined);
+});
+test('failed delta makes one provider request and explicit next attempt starts from full history', async () => {
+  const seen = [];
+  const provider = { async runTurn(...args) {
+    seen.push(args);
+    if (seen.length === 2) throw Object.assign(new Error('private stale cursor'), { code: 'CONTINUATION_STALE_HANDLE' });
+    return complete(undefined, { continuationHandle: sessionHandle() });
+  } };
+  const gemini = createGemini({ getAccessToken: async () => 'fixture', provider }), input = body(), options = { conversationId: 'host-one' };
+  const first = await gemini.generate('a', input, options), next = followedBy(input, first.response);
+  await assert.rejects(gemini.generate('a', next, options), code('CONTINUATION_STALE_HANDLE'));
+  assert.equal(seen.length, 2);
+  assert.ok(seen[1][3].continuation);
+  await gemini.generate('a', next, options);
+  assert.equal(seen.length, 3); assert.equal(seen[2][3].continuation, undefined);
+});
+test('clearContinuations revokes pending replies and existing account cursors', async () => {
+  const { gemini, seen } = fake(complete(undefined, { continuationHandle: sessionHandle() }));
+  assert.equal(typeof gemini.clearContinuations, 'function');
+  const input = body(), options = { conversationId: 'host-one' }, first = await gemini.generate('a', input, options);
+  gemini.clearContinuations({ accountId: 'a' });
+  await gemini.generate('a', followedBy(input, first.response), options);
+  assert.equal(seen[1][3].continuation, undefined);
+});
+test('preflight cancellation and invalid requests discard a prior cursor', async () => {
+  for (const invalid of ['cancelled', 'invalid-input']) {
+    const { gemini, seen } = fake(complete(undefined, { continuationHandle: sessionHandle() }));
+    const input = body(), options = { conversationId: 'host-one' }, first = await gemini.generate('a', input, options);
+    const request = followedBy(input, first.response);
+    const controller = new AbortController(); controller.abort();
+    await assert.rejects(gemini.generate('a', invalid === 'invalid-input' ? {} : request,
+      { ...options, ...(invalid === 'cancelled' ? { signal: controller.signal } : {}) }));
+    await gemini.generate('a', request, options);
+    assert.equal(seen[1][3].continuation, undefined, invalid);
+  }
+});
 const code = expected => error => error.code === expected;
 const plain = value => JSON.parse(JSON.stringify(value));
 
@@ -141,7 +211,7 @@ test('preserves complete host system, raw history, metadata, and every normalize
   const [account, request, , context] = seen[0];
   assert.equal(account, 'account-A');
   assert.equal(request.model, 'gemini-neon');
-  assert.equal(request.tools, undefined);
+  assert.deepEqual(request.tools, []);
   assert.equal(context.outputMode, 'buffered');
   const prepared = prepareRequest(input);
   assert.deepEqual(prepared.hostContext, input);
@@ -276,7 +346,7 @@ test('forwards actual inline image data through the provider image interface', a
   await gemini.generate('a', input);
   const content = seen[0][1].messages[0].content;
   assert.ok(Array.isArray(content));
-  assert.deepEqual(content[1], { type: 'image_url', image_url: { url: `data:image/png;base64,${image}` } });
+  assert.deepEqual(content[1], { type: 'image_url', image_url: { url: `data:image/png;base64,${image}`, detail: 'auto' } });
   assert.ok(!content[0].text.includes(image));
   assert.match(content[0].text, /attachment/);
 });
@@ -383,7 +453,7 @@ test('preserves requested names from parametersJsonSchema and more than 64 decla
 // Real pinned provider + native codec, fake wire transport only: no auth or network.
 async function wireFixture({ text = JSON.stringify({ role: 'assistant', content: 'Actual fixture answer.' }),
   mode = 3, thinking = 2, complete = true, end = true, failOpen = false,
-  endDelayMs = 0, terminalHttpStatus = 200, timeoutMs = 1000 } = {}) {
+  endDelayMs = 0, terminalHttpStatus = 200, timeoutMs = 1000, withContinuation = false } = {}) {
   const { lengthDelimited: m, varintField: v } = await import('../vendor/gemini-app2api/native-wire/protobuf.mjs');
   const seen = { tokens: [], turns: [], uploads: [], cancelled: 0 };
   const frame = m(1003, m(1, Buffer.concat([
@@ -404,6 +474,9 @@ async function wireFixture({ text = JSON.stringify({ role: 'assistant', content:
       if (failOpen) throw Object.assign(new Error('Fixture transport rejection'), { code: 'NATIVE_CONNECTION_FAILED' });
       return {
         events: { async *[Symbol.asyncIterator]() {
+          if (withContinuation) yield { type: 'frame', bytes: m(1014, m(1, Buffer.concat([
+            m(1, Buffer.from('fixture-remote-conversation')), m(2, Buffer.from('opaque-fixture-session')),
+          ]))) };
           yield { type: 'frame', bytes: frame };
           if (endDelayMs) await new Promise(resolve => setTimeout(resolve, endDelayMs));
           if (end) yield { type: 'end', grpcStatus: 0, httpStatus: terminalHttpStatus };
@@ -415,6 +488,25 @@ async function wireFixture({ text = JSON.stringify({ role: 'assistant', content:
   return { gemini, seen };
 }
 
+test('actual pinned provider sends only one image-free user delta with the expected continuation bytes', async () => {
+  const { gemini, seen } = await wireFixture({ withContinuation: true });
+  const input = body(), options = { conversationId: 'host-one' };
+  const first = await gemini.generate('a', input, options);
+  assert.equal(first.session.reusable, true);
+  assert.equal(first.session.fullBytes, Buffer.byteLength(seen.turns[0].messages[0].content));
+  assert.equal(first.session.wireBytes, Buffer.byteLength(seen.turns[0].messages[0].content));
+  const second = await gemini.generate('a', followedBy(input, first.response), options);
+  assert.equal(second.session.mode, 'continued');
+  assert.equal(seen.turns[0].continuation, undefined);
+  assert.ok(Buffer.isBuffer(seen.turns[1].continuation));
+  assert.equal(seen.turns[1].messages.length, 1);
+  assert.equal(seen.turns[1].messages[0].role, 'user');
+  assert.equal(typeof seen.turns[1].messages[0].content, 'string');
+  assert.match(seen.turns[1].messages[0].content, /HOST_CONTEXT_DELTA/);
+  assert.doesNotMatch(seen.turns[1].messages[0].content, /FULL SYSTEM|first task/);
+  assert.equal(second.session.wireBytes, Buffer.byteLength(seen.turns[1].messages[0].content));
+  assert.deepEqual(seen.turns[1].images, []);
+});
 test('uses the actual vendored native provider and verifies explicit model modes offline', async () => {
   for (const model of MODELS) {
     const { gemini, seen } = await wireFixture({ mode: model.modeCategory, thinking: 1 });

@@ -52,6 +52,63 @@ test('global takeover routes existing and new conversations automatically and bl
   f.statuses.set(C1,1);await f.select(C2,B);assert.equal((await f.host.state({conversationId:C1})).binding.accountId,B);
   await f.host.mode({enabled:false,conversationId:C2});assert.equal(f.routes.at(-1),nativeUrl);
 });
+test('forwards the trusted CID and exposes only safe continuation metadata', async t => {
+  const f = await fixture(t, { gemini: { generate: async (...args) => {
+    f.calls.push(args);
+    return { model, response: { candidates: [{ content: { parts: [{ text: 'ok' }] } }] },
+      session: { mode: 'continued', reason: 'matched_history', reusable: true, fullBytes: 10000,
+        wireBytes: 750, continuationHandle: 'SECRET', conversationId: 'PRIVATE-REMOTE' } };
+  } } });
+  await f.select(); await f.host.mode({ enabled: true, conversationId: C1 });
+  assert.equal((await f.post(f.envelope(C1))).status, 200);
+  assert.equal(f.calls[0][2].conversationId, C1);
+  const state = await f.host.state({ conversationId: C1 });
+  assert.deepEqual(state.lastReply.session, { mode: 'continued', reason: 'matched_history', reusable: true,
+    fullBytes: 10000, wireBytes: 750 });
+  assert.ok(!JSON.stringify(state).includes('SECRET'));
+  assert.ok(!JSON.stringify(state).includes('PRIVATE-REMOTE'));
+});
+test('lifecycle changes revoke cursors including default changes during an active turn', async t => {
+  const revoked = [];
+  const f = await fixture(t, { gemini: { clearContinuations: filter => revoked.push(filter) } });
+  await f.select(); await f.host.mode({ enabled: true, conversationId: C1 });
+  revoked.length = 0;
+  f.statuses.set(C1, 2);
+  await f.host.setDefault({ accountId: B, model, thinking: 2 });
+  assert.ok(revoked.some(filter => filter === undefined));
+  f.statuses.set(C1, 1);
+  await f.post(f.envelope(C1));
+  revoked.length = 0;
+  await f.host.cancel({ conversationId: C1 });
+  assert.deepEqual(revoked.at(-1), { conversationId: C1 });
+  await f.host.startLogin({ replaceAccountId: B });
+  assert.deepEqual(revoked.at(-1), { accountId: B });
+  await f.host.cancelLogin({ loginId: 'login' });
+  await f.host.remove({ accountId: B });
+  assert.deepEqual(revoked.at(-1), { accountId: B });
+  await f.host.close();
+  assert.equal(revoked.at(-1), undefined);
+});
+test('shutdown prevents an awaiting admission from starting a new provider turn', async t => {
+  let pause = false, enter, release;
+  const entered = new Promise(resolve => { enter = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  const f = await fixture(t, { accounts: { list: async () => {
+    if (pause) { enter(); await gate; }
+    return [{ id: A, status: 'ready' }];
+  } } });
+  await f.select(); await f.host.mode({ enabled: true, conversationId: C1 });
+  pause = true;
+  const request = f.post(f.envelope(C1));
+  await entered;
+  const closing = f.host.close();
+  release();
+  const response = await request;
+  assert.equal(response.status, 503);
+  assert.equal((await response.json()).error.code, 'HOST_CLOSING');
+  await closing;
+  assert.equal(f.calls.length, 0);
+});
 test('unknown status and visible busy summaries fail closed; failed route RPC keeps prior mode',async t=>{
   const f=await fixture(t);await f.select();f.statuses.set(C1,undefined);await assert.rejects(f.select(),{code:'HOST_STATUS_UNKNOWN'});
   f.statuses.set(C1,1);f.list.push({conversationId:C2,status:1,notFullyIdle:true});await assert.rejects(f.host.mode({enabled:true,conversationId:C1}),{code:'HOST_BUSY'});
