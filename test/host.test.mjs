@@ -16,7 +16,7 @@ const model='gemini-neon';
 const emptyProgress = { syncVersion: 0, initializedAt: null, lastSyncedAt: null, lastIncrementalAt: null,
   syncedMessageCount: 0, syncPending: false };
 async function fixture(t, options={}) {
-  const dataDir=await fs.mkdtemp(path.join(os.tmpdir(),'bridge-host-'));
+  const dataDir=await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()),'bridge-host-'));
   const statuses=new Map([[C1,1],[C2,1]]), routes=[], calls=[], cancelCalls=[];
   const list=[{conversationId:C1,status:1,notFullyIdle:false},{conversationId:C2,status:1,notFullyIdle:false}];
   let accountRows=[{id:A,status:'ready',email:'a@example.test'},{id:B,status:'ready',email:'b@example.test'}];
@@ -73,8 +73,10 @@ test('forwards the trusted CID and exposes only safe continuation metadata', asy
   assert.ok(!JSON.stringify(state).includes('PRIVATE-REMOTE'));
 });
 test('lifecycle changes preserve completed cursors and revoke pending tickets including during an active turn', async t => {
-  const revoked = [], pendingRevoked = [];
+  const revoked = [], pendingRevoked = [], blocked = [], flushed = [];
   const f = await fixture(t, { gemini: { clearContinuations: filter => revoked.push(filter),
+    blockContinuations: (filter, reason) => blocked.push({ filter, reason }),
+    flushContinuations: async () => flushed.push(true),
     revokePendingContinuations: () => pendingRevoked.push(true) } });
   await f.select(); await f.host.mode({ enabled: true, conversationId: C1 });
   revoked.length = 0;
@@ -86,14 +88,18 @@ test('lifecycle changes preserve completed cursors and revoke pending tickets in
   await f.post(f.envelope(C1));
   revoked.length = 0;
   await f.host.cancel({ conversationId: C1 });
-  assert.deepEqual(revoked.at(-1), { conversationId: C1 });
+  assert.deepEqual(revoked, []);
+  assert.deepEqual(blocked.at(-1), { filter: { accountId: B, conversationId: C1 }, reason: 'request_failed' });
   await f.host.startLogin({ replaceAccountId: B });
-  assert.deepEqual(revoked.at(-1), { accountId: B });
+  assert.deepEqual(revoked, []);
   await f.host.cancelLogin({ loginId: 'login' });
   await f.host.remove({ accountId: B });
   assert.deepEqual(revoked.at(-1), { accountId: B });
+  const purgesBeforeClose = revoked.length, flushesBeforeClose = flushed.length;
   await f.host.close();
-  assert.deepEqual(revoked.at(-1), {});
+  assert.equal(revoked.length, purgesBeforeClose);
+  assert.ok(pendingRevoked.length > 3);
+  assert.ok(flushed.length > flushesBeforeClose);
 });
 test('shutdown prevents an awaiting admission from starting a new provider turn', async t => {
   let pause = false, enter, release;
@@ -228,7 +234,7 @@ test('expired accounts may begin explicit replacement OAuth while selection stil
   assert.equal((await f.host.startLogin({replaceAccountId:A})).status,'pending');
 });
 test('stale owner recovery elects exactly one new service under concurrent startups',async t=>{
-  const dataDir=await fs.mkdtemp(path.join(os.tmpdir(),'bridge-owner-race-'));
+  const dataDir=await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()),'bridge-owner-race-'));
   t.after(()=>fs.rm(dataDir,{recursive:true,force:true}));
   const rpc={setEndpoint:async()=>{},getStatus:async()=>1,list:async()=>[],cancel:async()=>{}};
   const accounts={list:async()=>[],close:async()=>{}};
@@ -305,7 +311,9 @@ test('state mapping requires saved binding and current CID and reports only that
   assert.equal((await f.host.state({ conversationId: C1 })).mapping, null);
   await f.select(); m.seed(); m.seed(m.query(C2), 'remote-two'); m.seed(m.query(C1, B), 'remote-account-b');
   assert.equal((await f.host.state()).mapping, null);
-  assert.deepEqual((await f.host.state({ conversationId: C1 })).mapping, m.store.getMapping(m.query()));
+  const { blockedReason, requiresSync, ...projected } = m.store.getMapping(m.query());
+  assert.equal(blockedReason, null); assert.equal(requiresSync, false);
+  assert.deepEqual((await f.host.state({ conversationId: C1 })).mapping, projected);
   assert.equal((await f.host.state({ conversationId: C2 })).mapping.geminiConversationId, 'remote-two');
   await f.select(C1, B);
   assert.equal((await f.host.state({ conversationId: C1 })).mapping.geminiConversationId, 'remote-account-b');
@@ -319,7 +327,7 @@ test('state mapping requires saved binding and current CID and reports only that
 test('reset rejects stale snapshots and clears only exact mapping without generating', async t => {
   const m = mappingFixture(), f = await fixture(t, { gemini: m.gemini });
   await f.select(); m.seed(); m.seed(m.query(C2), 'remote-two'); m.seed(m.query(C1, B), 'remote-b');
-  m.seed(m.query(C1, A, 1), 'remote-thinking');
+  assert.equal(m.store.getMapping(m.query(C1, A, 1)).geminiConversationId, 'remote-one');
   assert.equal(typeof f.host.resetMapping, 'function');
   const snapshot = { ...m.query(), geminiConversationId: 'remote-one' };
   await assert.rejects(f.host.resetMapping({ ...snapshot, geminiConversationId: 'old-remote' }), { code: 'MAPPING_CHANGED', status: 409 });
@@ -328,7 +336,8 @@ test('reset rejects stale snapshots and clears only exact mapping without genera
   await f.select();
   const state = await f.host.resetMapping(snapshot);
   assert.equal(state.mapping.status, 'unmapped'); assert.equal(f.calls.length, 0);
-  for (const q of [m.query(C2), m.query(C1, B), m.query(C1, A, 1)]) assert.equal(m.store.getMapping(q).status, 'mapped');
+  for (const q of [m.query(C2), m.query(C1, B)]) assert.equal(m.store.getMapping(q).status, 'mapped');
+  assert.equal(m.store.getMapping(m.query(C1, A, 1)).status, 'unmapped');
   await assert.rejects(f.host.resetMapping(snapshot), { code: 'MAPPING_NOT_FOUND', status: 409 });
 });
 test('reset fails closed on busy or unknown current host and on malformed selection', async t => {
@@ -372,14 +381,17 @@ test('mapping conflict errors expose fixed Chinese messages and public 409 codes
   }
 });
 
-test('failed current generation invalidates only its immutable binding, retaining alternate account and thinking mappings', async t => {
-  const m = mappingFixture(), f = await fixture(t, { gemini: { ...m.gemini, generate: async () => { throw Error('failure'); } } });
-  await f.select(); m.seed(); m.seed(m.query(C1, B), 'remote-b'); m.seed(m.query(C1, A, 1), 'remote-thinking');
+test('host failure never clears completed mappings; the provider owns uncertain cursor blocking', async t => {
+  const cleared = [], m = mappingFixture(), f = await fixture(t, { gemini: { ...m.gemini,
+    clearContinuations: (...args) => { cleared.push(args); m.gemini.clearContinuations(...args); },
+    generate: async () => { throw Error('failure'); } } });
+  await f.select(); m.seed(); m.seed(m.query(C1, B), 'remote-b');
   await f.host.mode({ enabled: true, conversationId: C1 });
   assert.equal((await f.post(f.envelope(C1))).status, 502);
-  assert.equal(m.store.getMapping(m.query()).status, 'unmapped');
+  assert.deepEqual(cleared, []);
+  assert.equal(m.store.getMapping(m.query()).status, 'mapped');
   assert.equal(m.store.getMapping(m.query(C1, B)).status, 'mapped');
-  assert.equal(m.store.getMapping(m.query(C1, A, 1)).status, 'mapped');
+  assert.equal(m.store.getMapping(m.query(C1, A, 1)).geminiConversationId, 'remote-one');
 });
 test('queued reset checks saved selection after an earlier account change completes', async t => {
   const m = mappingFixture(), f = await fixture(t, { gemini: m.gemini });
@@ -394,18 +406,20 @@ test('queued reset checks saved selection after an earlier account change comple
   assert.equal(m.store.getMapping(m.query()).status, 'mapped');
   assert.equal(m.store.getMapping(m.query(C1, B)).status, 'mapped');
 });
-test('host mapping reports expired cursors as unmapped without refreshing idle TTL', async t => {
+test('host mapping preserves the same remote ID after long idle time without expiring it', async t => {
   let now = 0;
-  const store = new ContinuationStore({ now: () => now, idleTtlMs: 10 });
+  const store = new ContinuationStore({ now: () => now });
   const q = { accountId: A, conversationId: C1, model, thinking: 2 };
   const ticket = store.begin({ ...q, hostContext: { contents: [{ role: 'user', parts: [{ text: 'synthetic' }] }] } });
-  store.commit(ticket, { handle: { conversationId: 'expired-remote', bytes: Buffer.from('private') }, assistant: { role: 'model', parts: [{ text: 'ok' }] } });
-  const f = await fixture(t, { gemini: { getMapping: query => store.getMapping(query) } });
+  store.commit(ticket, { handle: { conversationId: 'idle-remote', bytes: Buffer.from('private') }, assistant: { role: 'model', parts: [{ text: 'ok' }] } });
+  const f = await fixture(t, { gemini: { getMapping: query => store.getMapping(query),
+    clearContinuations: query => store.invalidate(query) } });
   await f.select(); now = 9;
   assert.equal((await f.host.state({ conversationId: C1 })).mapping.status, 'mapped');
-  now = 10; const mapping = (await f.host.state({ conversationId: C1 })).mapping;
-  assert.equal(mapping.status, 'unmapped'); assert.equal(mapping.geminiConversationId, null);
-  await assert.rejects(f.host.resetMapping({ ...q, geminiConversationId: 'expired-remote' }), { code: 'MAPPING_NOT_FOUND' });
+  now = 365 * 24 * 60 * 60 * 1000; const mapping = (await f.host.state({ conversationId: C1 })).mapping;
+  assert.equal(mapping.status, 'mapped'); assert.equal(mapping.geminiConversationId, 'idle-remote');
+  assert.equal(mapping.expiresAt, null); assert.equal(mapping.turns, 1);
+  assert.equal((await f.host.resetMapping({ ...q, geminiConversationId: 'idle-remote' })).mapping.status, 'unmapped');
 });
 
 test('real host reset makes the next generation send complete context while another CID continues incrementally', async t => {
@@ -579,20 +593,44 @@ test('mapping statistics are explicitly projected and validated even after expir
   assert.equal(invalid.syncVersion, 0); assert.equal(invalid.syncedMessageCount, 0); assert.equal(invalid.syncPending, false);
   for (const key of ['initializedAt', 'lastSyncedAt', 'lastIncrementalAt']) assert.equal(invalid[key], null);
 });
-test('account reauthorization and removal purge safe progress while mapping cancellation retains it', async t => {
+test('media progress exposes a validated last request ID without granting mapping actions', async t => {
+  let raw = { status: 'unmapped', syncVersion: 1, initializedAt: '2026-12-11T00:00:00.000Z',
+    lastSyncedAt: '2026-12-11T00:00:00.000Z', syncedMessageCount: 218,
+    lastGeminiConversationId: 'verified-media-remote', nonReusableReason: 'media',
+    handle: { bytes: 'private-handle' } };
+  const f = await fixture(t, { gemini: { getMapping: () => raw } }); await f.select();
+  const mapping = (await f.host.state({ conversationId: C1 })).mapping;
+  assert.equal(mapping.lastGeminiConversationId, 'verified-media-remote');
+  assert.equal(mapping.nonReusableReason, 'media');
+  assert.equal(mapping.geminiConversationId, null); assert.equal(mapping.status, 'unmapped');
+  assert.equal(mapping.syncedMessageCount, 218); assert.equal(mapping.syncPending, false);
+  assert.ok(!JSON.stringify(mapping).includes('private-handle'));
+  await assert.rejects(f.host.syncContext({ accountId: A, conversationId: C1, model, thinking: 2,
+    geminiConversationId: 'verified-media-remote' }), { code: 'MAPPING_NOT_FOUND' });
+  raw = { ...raw, lastGeminiConversationId: 'x'.repeat(257) };
+  assert.equal((await f.host.state({ conversationId: C1 })).mapping.lastGeminiConversationId, null);
+  raw = { ...raw, nonReusableReason: 'private-reason', lastGeminiConversationId: 'private-id' };
+  const unknown = (await f.host.state({ conversationId: C1 })).mapping;
+  assert.ok(!JSON.stringify(unknown).includes('private'));
+});
+test('account reauthorization retains its mapping while explicit account removal purges only that account', async t => {
   const m = mappingFixture(), f = await fixture(t, { gemini: m.gemini });
   await f.select(); m.seed();
   await f.host.resetMapping({ ...m.query(), geminiConversationId: 'remote-one' });
   assert.equal(m.store.getMapping(m.query()).syncVersion, 1);
   m.seed(); m.seed(m.query(C1, B), 'remote-b');
+  const retained = m.store.getMapping(m.query());
   await f.host.startLogin({ replaceAccountId: A });
-  assert.equal(m.store.getMapping(m.query()).syncVersion, 0);
+  assert.equal(m.store.getMapping(m.query()).syncVersion, retained.syncVersion);
+  assert.equal(m.store.getMapping(m.query()).geminiConversationId, retained.geminiConversationId);
   assert.equal(m.store.getMapping(m.query(C1, B)).syncVersion, 1);
   await f.host.cancelLogin({ loginId: 'login' });
-  m.seed(); await f.host.remove({ accountId: A });
+  await f.host.remove({ accountId: A });
   assert.equal(m.store.getMapping(m.query()).syncVersion, 0);
   assert.equal(m.store.getMapping(m.query(C1, B)).syncVersion, 1);
-  await f.host.close(); assert.equal(m.store.getMapping(m.query(C1, B)).syncVersion, 0);
+  await f.host.close();
+  assert.equal(m.store.getMapping(m.query(C1, B)).syncVersion, 1);
+  assert.equal(m.store.getMapping(m.query(C1, B)).geminiConversationId, 'remote-b');
 });
 test('resynced reply mode and manual sync reason pass the safe session projection', async t => {
   const f = await fixture(t, { gemini: { generate: async () => ({ model, response: { candidates: [] },
@@ -602,6 +640,95 @@ test('resynced reply mode and manual sync reason pass the safe session projectio
     { mode: 'resynced', reason: 'manual_sync', reusable: true, fullBytes: 1500, wireBytes: 1700 });
 });
 
+test('JSON parser reason survives in safe failure status while blocked retry makes no new generation', async t => {
+  let calls = 0;
+  const f = await fixture(t, { gemini: { async generate() {
+    calls++;
+    throw Object.assign(Error('private-reply-content'), { code: 'INVALID_TOOL_JSON',
+      nativeEvidence: { toolProtocolReason: 'invalid_escape', upstreamMessage: 'private-reply-content' } });
+  } } });
+  await f.select(); await f.host.mode({ enabled: true, conversationId: C1 });
+  const response = await f.post(f.envelope(C1)); assert.equal(response.status, 502);
+  const state = await f.host.state({ conversationId: C1 });
+  assert.equal(state.lastError.toolProtocolReason, 'invalid_escape');
+  assert.ok(!JSON.stringify(state).includes('private-reply-content'));
+  const retry = await f.post(f.envelope(C1));
+  assert.equal(retry.status, 409);
+  assert.equal((await retry.json()).error.causeCode, 'INVALID_TOOL_JSON');
+  assert.equal(calls, 1);
+});
+
+test('allow retry never discards completed session mappings or authorizes a new full request', async t => {
+  const removed = [], f = await fixture(t, { gemini: { clearContinuations: (...args) => removed.push(args) } });
+  await f.select();
+  await f.host.retry({ conversationId: C1 });
+  assert.deepEqual(removed, []);
+});
+
+test('shutdown restores routing and releases ownership even if checkpoint flush fails', async t => {
+  let fail = false, closed = 0;
+  const f = await fixture(t, { accounts: { async close() { closed++; } },
+    gemini: { async flushContinuations() {
+      if (fail) throw Object.assign(Error('private-disk-error'), { code: 'CONTINUATION_STORAGE_FAILED' });
+    } } });
+  await f.select(); await f.host.mode({ enabled: true, conversationId: C1 }); fail = true;
+  const result = await f.host.close();
+  assert.equal(result.restoreStatus, 'restored');
+  assert.equal(result.storageStatus, 'failed');
+  assert.equal(f.routes.at(-1), nativeUrl);
+  assert.equal(closed, 1);
+  await assert.rejects(fs.access(path.join(f.dataDir, 'owner.lock')), { code: 'ENOENT' });
+});
+
+test('known blocked mapping remains visible and explicit sync or reset is available with exact scope', async t => {
+  let queued = 0, reset = 0, flushes = 0;
+  const gemini = { getMapping: () => ({ status: 'blocked', geminiConversationId: 'blocked-remote',
+    requiresSync: true, blockedReason: 'request_failed', syncVersion: 1,
+    initializedAt: '2026-12-11T00:00:00.000Z', lastSyncedAt: '2026-12-11T00:00:00.000Z' }),
+    requestContextSync() { queued++; }, clearContinuations() { reset++; }, async flushContinuations() { flushes++; } };
+  const f = await fixture(t, { gemini }); await f.select();
+  const before = (await f.host.state({ conversationId: C1 })).mapping;
+  assert.equal(before.status, 'blocked'); assert.equal(before.requiresSync, true);
+  const exact = { accountId: A, conversationId: C1, model, thinking: 2, geminiConversationId: 'blocked-remote' };
+  await f.host.syncContext(exact); assert.equal(queued, 1);
+  await f.host.resetMapping(exact); assert.equal(reset, 1);
+  assert.equal(flushes, 2);
+});
+
+test('per-request diagnostics expose measured sizes and timing without retaining prompts or other account history', async t => {
+  let now = 1000;
+  const f = await fixture(t, { host: { now: () => now }, gemini: { async generate(accountId, request, options) {
+    options.onRequestMetrics({ mode: 'continued', reason: 'matched_history', fullPromptBytes: 1200000,
+      sentPromptBytes: 1433, historyMessages: 235, newMessages: 1, historyImages: 1, newImages: 0,
+      uploadedImageBytes: 0, providerAttempts: 1, actualWireBytes: 3900, firstResponseMs: 800,
+      responseBytes: 70, modelCompleted: true, wireEnded: true, prompt: 'PRIVATE_PROMPT', handle: 'PRIVATE_HANDLE' });
+    now = 3500;
+    return { model, response: { candidates: [] },
+      session: { mode: 'continued', reason: 'matched_history', reusable: true, fullBytes: 1200000, wireBytes: 1433 } };
+  } } });
+  await f.select(); await f.host.mode({ enabled: true, conversationId: C1 });
+  assert.equal((await f.post(f.envelope(C1))).status, 200);
+  const state = await f.host.state({ conversationId: C1 });
+  assert.equal(state.requestLog.length, 1);
+  const record = state.requestLog[0];
+  assert.equal(record.status, 'succeeded'); assert.equal(record.sentPromptBytes, 1433);
+  assert.equal(record.mode, 'continued'); assert.equal(record.actualWireBytes, 3900);
+  assert.equal(record.totalMs, 2500); assert.equal(record.providerAttempts, 1);
+  assert.equal(record.newImages, 0); assert.equal(record.firstResponseMs, 800);
+  assert.ok(!JSON.stringify(state.requestLog).includes('PRIVATE'));
+  assert.deepEqual((await f.host.state({ conversationId: C2 })).requestLog, []);
+  await f.select(C1, B);
+  assert.deepEqual((await f.host.state({ conversationId: C1 })).requestLog, []);
+});
+
+test('blocked before provider is visible as a no-send request record', async t => {
+  const f = await fixture(t, { gemini: { async generate() { throw Object.assign(Error('blocked'), { code: 'CONTEXT_SYNC_REQUIRED' }); } } });
+  await f.select(); await f.host.mode({ enabled: true, conversationId: C1 });
+  assert.equal((await f.post(f.envelope(C1))).status, 502);
+  const entry = (await f.host.state({ conversationId: C1 })).requestLog[0];
+  assert.equal(entry.status, 'blocked'); assert.equal(entry.providerAttempts, 0);
+  assert.equal(entry.sentPromptBytes, null); assert.equal(entry.code, 'CONTEXT_SYNC_REQUIRED');
+});
 test('real host queues latest full sync to the same Gemini CID and subsequent requests return to delta', async t => {
   let now = 100;
   const turns = [], store = new ContinuationStore({ now: () => now });

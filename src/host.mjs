@@ -6,6 +6,9 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createRpc } from './rpc.mjs';
 import { MODELS } from './gemini.mjs';
+import { TOOL_JSON_REASONS } from '../vendor/gemini-app2api/src/tool-protocol.mjs';
+import { createPersistentContinuationStore } from './session-persistence.mjs';
+import { RequestLog } from './request-log.mjs';
 
 const execFileAsync = promisify(execFile);
 const CID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -40,6 +43,9 @@ const PUBLIC_CODES = new Set(`
   UNEXPECTED_PROVIDER_TOOL_CALL ADMIN_TOKEN_REQUIRED ADMIN_CONFIG_INVALID
   ADMIN_PRELOAD_UNAVAILABLE CONTINUATION_BUSY CONTINUATION_STALE_HANDLE
   MAPPING_SELECTION_CHANGED MAPPING_CHANGED MAPPING_NOT_FOUND
+  CONTEXT_SYNC_REQUIRED UNSUPPORTED_MEDIA_CONTINUATION CONTINUATION_CAPACITY
+  CONTINUATION_STORAGE_INVALID CONTINUATION_STORAGE_FAILED
+  CONTEXT_CHECKPOINT_LIMIT
 `.trim().split(/\s+/));
 
 export function publicError(error) {
@@ -53,8 +59,13 @@ export function publicError(error) {
     BINDING_REQUIRED: '请先为当前会话选择账号和模型。',
     BACKEND_RETRY_REQUIRED: '上次请求失败，自动重试已暂停。请在 Gemini Bridge for Antigravity 面板点击“允许重试”，再回到对话框继续。',
     NATIVE_TURN_TIMEOUT: 'Gemini 请求超时，未收到完整回复。请在 Gemini Bridge for Antigravity 面板检查状态。',
-    CONTINUATION_STALE_HANDLE: 'Gemini 会话续接已失效。请在面板允许重试，下一次将用完整上下文重新建立会话。',
+    CONTINUATION_STALE_HANDLE: 'Gemini 会话续接已失效，已停止发送。请手动同步上下文或取消映射，不会自动全量初始化。',
     CONTINUATION_BUSY: '同一会话的 Gemini 请求仍在执行，请等待完成。',
+    CONTEXT_SYNC_REQUIRED: '当前会话无法确认安全续接，未发送任何全量上下文。请手动同步上下文或取消映射。',
+    UNSUPPORTED_MEDIA_CONTINUATION: '当前媒体无法确认续接，未自动重新初始化。请手动同步上下文。',
+    CONTINUATION_CAPACITY: '本地会话映射容量已满，已停止新建，不会自动丢弃已有映射。',
+    CONTINUATION_STORAGE_INVALID: '本地会话映射记录无法校验，已停止，未自动重新初始化。',
+    CONTINUATION_STORAGE_FAILED: '本地会话映射保存失败，已停止发送。请检查本机存储后重试。',
     UNAUTHORIZED: '管理请求未通过认证。',
     MAPPING_SELECTION_CHANGED: '账号或模型配置已改变，请刷新当前映射后重试。',
     MAPPING_CHANGED: '当前 Gemini 会话映射已改变，请刷新后重试。',
@@ -94,16 +105,29 @@ function safeMapping({ accountId, conversationId, model, thinking }, value) {
   const remoteId = typeof value?.geminiConversationId === 'string' && value.geminiConversationId.length > 0
     && value.geminiConversationId.length <= 256 ? value.geminiConversationId : null;
   const status = value?.status === 'busy' ? 'busy'
+    : value?.status === 'blocked' ? 'blocked'
     : value?.status === 'mapped' && remoteId !== null ? 'mapped' : 'unmapped';
   const live = status !== 'unmapped';
   const expiresAt = live ? safeIso(value?.expiresAt) : null;
+  const mediaProgress = value?.nonReusableReason === 'media' && safeCount(value?.syncVersion) > 0
+    && safeIso(value?.lastSyncedAt) !== null;
+  const lastRemoteId = typeof value?.lastGeminiConversationId === 'string'
+    && value.lastGeminiConversationId.length > 0 && value.lastGeminiConversationId.length <= 256
+    ? value.lastGeminiConversationId : null;
   return { accountId, conversationId, model, thinking, status,
     geminiConversationId: live ? remoteId : null,
     turns: live ? safeCount(value?.turns) : 0, expiresAt,
     syncVersion: safeCount(value?.syncVersion),
     initializedAt: safeIso(value?.initializedAt), lastSyncedAt: safeIso(value?.lastSyncedAt),
     lastIncrementalAt: safeIso(value?.lastIncrementalAt), syncedMessageCount: safeCount(value?.syncedMessageCount),
-    syncPending: live && remoteId !== null && value?.syncPending === true };
+    syncPending: live && remoteId !== null && value?.syncPending === true,
+    ...(status === 'blocked' ? {
+      requiresSync: true,
+      blockedReason: ['history_changed', 'request_failed', 'invalid_handle', 'unsupported_media', 'interrupted', 'invalid_assistant']
+        .includes(value?.blockedReason) ? value.blockedReason : 'request_failed',
+      syncPending: value?.syncPending === true,
+    } : {}),
+    ...(mediaProgress ? { nonReusableReason: 'media', lastGeminiConversationId: lastRemoteId } : {}) };
 }
 
 export async function readJson(req, max = 65536) {
@@ -268,7 +292,8 @@ export async function createHost({
     nativeUrl = validateNativeUrl(nativeUrl ?? await discoverNativeUrl({ readParentCommand }));
     if (typeof accounts === 'function') accounts = await accounts({ dataDir });
     if (typeof gemini === 'function') {
-      gemini = await gemini({ getAccessToken: accounts.getAccessToken, timeoutMs });
+      gemini = await gemini({ getAccessToken: accounts.getAccessToken, timeoutMs,
+        continuationStore: await createPersistentContinuationStore({ dataDir }) });
     }
     const file = path.join(dataDir, 'host-state.json');
     let persisted = {};
@@ -281,6 +306,7 @@ export async function createHost({
     }
     const bindings = new Map(), owned = new Set(), active = new Map();
     const circuits = new Set(), replies = new Map(), errors = new Map();
+    const requestLog = new RequestLog({ now });
     const locks = new Map(), loginAccounts = new Map();
     let defaultBinding = null, enabled = false, closing = false, closePromise;
     let restoreStatus = 'pending', tail = Promise.resolve();
@@ -437,6 +463,8 @@ export async function createHost({
         lastReply: latestEntry(replies, conversationId),
         lastError: latestEntry(errors, conversationId),
         circuitCount: circuits.size,
+        requestLog: binding && conversationId
+          ? requestLog.list({ accountId: binding.accountId, conversationId }) : [],
       };
     }
 
@@ -446,7 +474,7 @@ export async function createHost({
     await persist();
     const capability = '/' + randomBytes(24).toString('hex');
     proxy = http.createServer(async (req, res) => {
-      let cid, controller, started = false, disconnected = false;
+      let cid, controller, requestId, started = false, disconnected = false;
       const abort = () => { disconnected = true; controller?.abort(); };
       const assertConnected = () => {
         if (disconnected || req.aborted || res.destroyed) throw fault('REQUEST_ABORTED', 499);
@@ -501,6 +529,7 @@ export async function createHost({
           if (!enabled) throw fault('MODE_DISABLED', 409);
           binding = defaultBinding;
           if (!binding) throw fault('BINDING_REQUIRED', 409);
+          requestId = requestLog.start({ ...binding, conversationId: cid, hostBytes: Buffer.byteLength(JSON.stringify(body.request)) });
           if (circuits.has(cid)) throw Object.assign(fault('BACKEND_RETRY_REQUIRED', 409), {
             causeCode: errors.get(cid)?.code,
           });
@@ -520,15 +549,16 @@ export async function createHost({
           result = await gemini.generate(binding.accountId, body.request, {
             model: binding.model, thinking: binding.thinking, conversationId: cid,
             signal: AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs)]),
+            onRequestMetrics: metrics => requestLog.update(requestId, metrics),
           });
           if (controller.signal.aborted) throw fault('REQUEST_ABORTED', 499);
         } catch (error) {
-          gemini.clearContinuations?.({ accountId: binding.accountId, conversationId: cid,
-            model: binding.model, thinking: binding.thinking });
           circuits.add(cid);
           const code = PUBLIC_CODES.has(error?.code) ? error.code
             : controller.signal.aborted ? 'REQUEST_ABORTED' : 'BACKEND_FAILED';
-          errors.set(cid, { code, at: new Date(now()).toISOString(), conversationId: cid });
+          const reason = error?.nativeEvidence?.toolProtocolReason;
+          errors.set(cid, { code, at: new Date(now()).toISOString(), conversationId: cid,
+            ...(TOOL_JSON_REASONS.includes(reason) ? { toolProtocolReason: reason } : {}) });
           throw fault(code, controller.signal.aborted ? 499 : 502);
         }
         const toolNames = (result.response?.candidates ?? [])
@@ -540,6 +570,7 @@ export async function createHost({
           at: new Date(now()).toISOString(), toolNames, conversationId: cid,
           ...(safeSession(result.session) ? { session: safeSession(result.session) } : {}),
         });
+        requestLog.finish(requestId, { status: 'succeeded', toolCalls: toolNames.length });
         errors.delete(cid);
         const envelope = { response: result.response, traceId: '', metadata: {} };
         if (route === 'streamGenerateContent') {
@@ -547,6 +578,12 @@ export async function createHost({
           res.end('data: ' + JSON.stringify(envelope) + '\n\n');
         } else json(res, 200, envelope);
       } catch (error) {
+        requestLog.finish(requestId, {
+          status: ['BACKEND_RETRY_REQUIRED', 'CONTEXT_SYNC_REQUIRED', 'UNSUPPORTED_MEDIA_CONTINUATION',
+            'CONTINUATION_CAPACITY', 'CONTEXT_CHECKPOINT_LIMIT', 'HOST_BUSY'].includes(error?.code) ? 'blocked' : 'failed',
+          code: PUBLIC_CODES.has(error?.code) ? error.code : 'INTERNAL_ERROR',
+          toolProtocolReason: errors.get(cid)?.toolProtocolReason,
+        });
         const safe = publicError(error);
         if (!res.headersSent && !res.destroyed) json(res, safe.status, safe.body);
         else if (!res.destroyed) res.end();
@@ -566,8 +603,8 @@ export async function createHost({
     async function changeMapping(input, sync) {
       const conversationId = cidValue(input?.conversationId), expected = selection(input);
       const geminiConversationId = input.geminiConversationId;
-      if (typeof geminiConversationId !== 'string' || !geminiConversationId.length
-        || geminiConversationId.length > 256) throw fault('INVALID_REQUEST');
+      if (geminiConversationId !== null && (typeof geminiConversationId !== 'string' || !geminiConversationId.length
+        || geminiConversationId.length > 256)) throw fault('INVALID_REQUEST');
       await serialize(async () => {
         if (!defaultBinding || Object.keys(expected).some(key => defaultBinding[key] !== expected[key])) {
           throw fault('MAPPING_SELECTION_CHANGED', 409);
@@ -581,12 +618,13 @@ export async function createHost({
         ensureOpen();
         const query = { ...expected, conversationId }, mapping = gemini.getMapping?.(query);
         if (mapping?.status === 'busy') throw fault('HOST_BUSY', 409);
-        if (mapping?.status !== 'mapped') throw fault('MAPPING_NOT_FOUND', 409);
+        if (!['mapped', 'blocked'].includes(mapping?.status)) throw fault('MAPPING_NOT_FOUND', 409);
         if (mapping.geminiConversationId !== geminiConversationId) throw fault('MAPPING_CHANGED', 409);
         if (sync) {
           if (typeof gemini.requestContextSync !== 'function') throw fault('MAPPING_NOT_FOUND', 409);
           gemini.requestContextSync({ ...query, geminiConversationId });
         } else gemini.clearContinuations?.(query);
+        await gemini.flushContinuations?.();
         circuits.delete(conversationId);
         errors.delete(conversationId);
       });
@@ -665,9 +703,13 @@ export async function createHost({
             }
           }
           for (const id of checkIds) await idle(id);
+          if (defaultBinding) {
+            gemini.retryContinuations?.({ accountId: defaultBinding.accountId,
+              ...(conversationId ? { conversationId } : {}) });
+            await gemini.flushContinuations?.();
+          }
           circuits.clear();
           errors.clear();
-          gemini.clearContinuations?.();
         });
         return state({ conversationId });
       },
@@ -678,11 +720,13 @@ export async function createHost({
           if (!targets.length) throw fault('BINDING_REQUIRED', 409);
           let rpcError = null;
           for (const cid of targets) {
-            gemini.clearContinuations?.({ conversationId: cid });
+            gemini.blockContinuations?.({ accountId: active.get(cid)?.binding.accountId ?? defaultBinding?.accountId,
+              conversationId: cid }, 'request_failed');
             try { await invoke('cancel', cid); }
             catch (error) { rpcError ??= error; }
             finally { active.get(cid)?.controller.abort(); }
           }
+          await gemini.flushContinuations?.();
           if (rpcError) throw rpcError;
         });
         return state({ conversationId });
@@ -694,7 +738,6 @@ export async function createHost({
             await checkUnlocked(id);
             await account(id, false);
             await referencesIdle(id);
-            gemini.clearContinuations?.({ accountId: id }, { forgetProgress: true });
             locks.set(id, 'starting');
           }
           try {
@@ -737,6 +780,7 @@ export async function createHost({
           await checkUnlocked(accountId);
           await referencesIdle(accountId);
           gemini.clearContinuations?.({ accountId }, { forgetProgress: true });
+          await gemini.flushContinuations?.();
           locks.set(accountId, 'remove');
           try {
             const result = await accounts.remove(accountId);
@@ -759,10 +803,16 @@ export async function createHost({
       close() {
         if (closePromise) return closePromise;
         closing = true;
-        gemini.clearContinuations?.({}, { forgetProgress: true });
+        gemini.revokePendingContinuations?.();
         closePromise = (async () => {
+          let storageStatus = 'saved';
+          const flush = async () => {
+            try { await gemini.flushContinuations?.(); }
+            catch { storageStatus = 'failed'; }
+          };
           await tail;
-          gemini.clearContinuations?.({}, { forgetProgress: true });
+          gemini.revokePendingContinuations?.();
+          await flush();
           const cancellation = [];
           for (const cid of owned) {
             if (active.has(cid) || await status(cid) !== 'idle') {
@@ -785,9 +835,9 @@ export async function createHost({
             setTimeout(() => proxy.closeAllConnections?.(), 100).unref();
           });
           await accounts.close().catch(() => {});
-          gemini.clearContinuations?.({}, { forgetProgress: true });
+          await flush();
           await unlock();
-          return { restoreStatus, cancellation };
+          return { restoreStatus, cancellation, storageStatus };
         })();
         return closePromise;
       },

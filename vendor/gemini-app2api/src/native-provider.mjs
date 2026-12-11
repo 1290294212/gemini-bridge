@@ -420,6 +420,11 @@ export class NativeDirectProvider {
     let modelComplete = false, modelCompleteAt = null, lastTextProgressAt = null, lastGenerationProgressAt = null, ended = false, grpc = null, httpStatus = null, downgrade = false, phase = 'auth';
     let thoughtHighWaterBytes = 0, allowThoughtRebase = false;
     let observedFallback = null, downgradeReason = null, observedAttribution = null;
+    let identityFailure = null;
+    const attributionModel = () => NEON_ATTRIBUTION.test(observedAttribution ?? '') ? 'gemini-neon'
+      : HYDROGEN_ATTRIBUTION.test(observedAttribution ?? '') ? 'gemini-hydrogen'
+      : CARBON_ATTRIBUTION.test(observedAttribution ?? '') ? 'gemini-carbon'
+      : /\bflash[\s_-]*lite\b/i.test(observedAttribution ?? '') ? 'gemini-flash-lite' : 'unknown';
     const attributionMatches = value => (!requiresHydrogen || HYDROGEN_ATTRIBUTION.test(value ?? '')) && (!requiresNeon || NEON_ATTRIBUTION.test(value ?? '')) && (!requiresCarbon || CARBON_ATTRIBUTION.test(value ?? ''));
     const attributionVerified = () => attributionMatches(observedAttribution);
     let snapshotId = null, revisionCount = 0, quotaObservation = null, quotaFrames = 0;
@@ -817,13 +822,18 @@ export class NativeDirectProvider {
           }
           if (frameResolved && info.attribution !== null && info.attribution.length > 0) {
             observedAttribution = info.attribution;
-            if (!attributionMatches(info.attribution)) downgrade = true;
+            if (!attributionMatches(info.attribution)) { downgrade = true; identityFailure = 'attribution_mismatch'; }
           }
           // Final generate evidence must name the requested mode unless auto selection is enabled.
           // Prior proven rejection is sticky; an unresolved zero is not a proven downgrade.
           if (!isAutoModel) {
-            if (observedMode !== null && observedMode !== 0 && observedMode !== modeCategory) downgrade = true;
-            if (info.fallback === 1 || (info.downgradeReason !== null && info.downgradeReason !== undefined && info.downgradeReason !== 0)) downgrade = true;
+            if (observedMode !== null && observedMode !== 0 && observedMode !== modeCategory) {
+              downgrade = true; identityFailure = 'mode_mismatch';
+            }
+            if (info.fallback === 1) { downgrade = true; identityFailure = 'fallback'; }
+            if (info.downgradeReason !== null && info.downgradeReason !== undefined && info.downgradeReason !== 0) {
+              downgrade = true; identityFailure = 'provider_reason';
+            }
           }
           if (info.thinkingLevel !== null && info.thinkingLevel !== undefined) {
             if (!Number.isSafeInteger(info.thinkingLevel) || info.thinkingLevel < 0 || info.thinkingLevel > 4) fail('INVALID_NATIVE_THINKING_LEVEL');
@@ -1106,6 +1116,7 @@ export class NativeDirectProvider {
       result.nativeEvidence = safeNativeEvidence({ phase: 'validate', upstreamHttpStatus: httpStatus, grpcStatus: grpc,
         wireEnded: ended, modelCompleted: modelComplete, frameCount: frames, receivedBytes: received,
         observedMode, observedThinking, fallback: observedFallback, downgradeReason,
+        identityFailure, attributionModel: attributionModel(),
         nativeTextBytes: Buffer.byteLength(rawText), ...outputShape,
         nativeResponseRevisions: revisionCount, nativeResponseIdentityVerified: snapshotId !== null });
       phase = 'output';
@@ -1167,6 +1178,7 @@ export class NativeDirectProvider {
         frameCount: frames, receivedBytes: transport.receivedBytes ?? received,
         observedMode, observedThinking,
         fallback: observedFallback, downgradeReason,
+        identityFailure, attributionModel: attributionModel(),
         toolProtocolReason: safe.toolProtocolReason,
         ...((readExit === 'deferred_tool_error' || (readExit === 'complete_grace' && phase === 'validate' && TOOL_ERRORS.has(safe.code))) ? { toolErrorEarlyStop: true } : {}),
         ...(outputObserved ? { nativeTextBytes: Buffer.byteLength(rawText), ...outputShape,

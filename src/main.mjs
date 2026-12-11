@@ -48,6 +48,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     try {
       const result = await runtime?.close();
       if (result?.restoreStatus === 'failed') process.stderr.write('Gemini Bridge for Antigravity: HOST_RESTORE_FAILED\n');
+      if (result?.storageStatus === 'failed') process.stderr.write('Gemini Bridge for Antigravity: CONTINUATION_STORAGE_FAILED\n');
     } catch { process.stderr.write('Gemini Bridge for Antigravity: HOST_SHUTDOWN_FAILED\n'); }
     process.exitCode = 0;
   };

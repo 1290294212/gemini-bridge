@@ -1,389 +1,377 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { ContinuationStore } from '../src/continuation.mjs';
 
-const { ContinuationStore } = await import('../src/continuation.mjs').catch(error => {
-  if (error.code === 'ERR_MODULE_NOT_FOUND') return {};
-  throw error;
-});
 const input = (conversationId = 'host-one', accountId = 'account-one') => ({
   conversationId, accountId, model: 'gemini-neon', thinking: 1,
   hostContext: {
-    systemInstruction: { parts: [{ text: 'Keep all project rules.' }] },
+    systemInstruction: { parts: [{ text: 'Keep private project rules.' }] },
     tools: [], labels: { cascade_id: conversationId, last_execution_id: 'first-execution' },
-    contents: [{ role: 'user', parts: [{ text: 'Remember first value.' }] }],
+    contents: [{ role: 'user', parts: [{ text: 'Remember private first value.' }] }],
   },
 });
-const assistant = { role: 'model', parts: [{ text: 'Remembered.' }] };
+const assistant = { role: 'model', parts: [{ text: 'Remembered privately.' }] };
 const handle = (id = 'remote-one') => ({ conversationId: id, bytes: Buffer.from('opaque-private-session') });
-const next = (base, answer = assistant) => ({
-  ...structuredClone(base),
-  hostContext: { ...structuredClone(base.hostContext), contents: [
-    ...structuredClone(base.hostContext.contents), structuredClone(answer),
-    { role: 'user', parts: [{ text: 'Continue.' }] },
-  ] },
-});
+const next = (base, answer = assistant) => ({ ...structuredClone(base), hostContext: {
+  ...structuredClone(base.hostContext), contents: [...structuredClone(base.hostContext.contents),
+    structuredClone(answer), { role: 'user', parts: [{ text: 'Continue.' }] }],
+} });
 function seed(store, base = input(), answer = assistant) {
   const ticket = store.begin(base);
   assert.equal(ticket.mode, 'full');
-  store.commit(ticket, { handle: handle(), assistant: answer });
+  assert.equal(store.commit(ticket, { handle: handle(), assistant: answer }), true);
   return next(base, answer);
 }
+const progress = value => Object.fromEntries(['syncVersion', 'initializedAt', 'lastSyncedAt',
+  'lastIncrementalAt', 'syncedMessageCount'].map(key => [key, value[key]]));
+const blocked = (store, request, reason) => {
+  const mapping = store.getMapping(request);
+  assert.equal(mapping.status, 'blocked'); assert.equal(mapping.requiresSync, true);
+  if (reason) assert.equal(mapping.blockedReason, reason);
+  return mapping;
+};
 
-test('exports a bounded continuation store', () => {
-  assert.equal(typeof ContinuationStore, 'function');
-});
-test('only a verified accepted assistant prefix enables incremental replay', () => {
+test('verified assistant prefix continues with only the new host contents', () => {
   const store = new ContinuationStore(), request = seed(store), ticket = store.begin(request);
-  assert.equal(ticket.mode, 'continued');
-  assert.equal(ticket.continuation.expectedConvId, 'remote-one');
+  assert.equal(ticket.mode, 'continued'); assert.equal(ticket.continuation.expectedConvId, 'remote-one');
   assert.deepEqual(ticket.deltaContext.contents, request.hostContext.contents.slice(-1));
-  assert.equal(ticket.deltaContext.contents.length, 1);
-  assert.ok(!JSON.stringify(ticket.deltaContext).includes('Remember first value.'));
+  assert.ok(!JSON.stringify(ticket.deltaContext).includes('private first'));
 });
-test('exact tool IDs, arguments and actual tool outcomes survive the delta', () => {
-  const store = new ContinuationStore(), base = input();
-  const call = { role: 'model', parts: [
-    { text: 'Inspecting.' },
-    { functionCall: { id: 'exact-ID/7', name: 'read_file', args: { AbsolutePath: '/synthetic/item' } } },
-  ] };
-  const request = seed(store, base, call);
-  request.hostContext.contents.at(-1).parts = [{ functionResponse: {
-    id: 'exact-ID/7', name: 'read_file', response: { text: 'actual host observation' },
-  } }];
-  const ticket = store.begin(request);
-  assert.equal(ticket.mode, 'continued');
-  assert.deepEqual(ticket.deltaContext.contents[0], request.hostContext.contents.at(-1));
-  ticket.deltaContext.contents[0].parts[0].functionResponse.response.text = 'mutated by caller';
-  assert.equal(request.hostContext.contents.at(-1).parts[0].functionResponse.response.text, 'actual host observation');
+test('model and thinking changes reuse the same account+CID mapping', () => {
+  const store = new ContinuationStore(), request = seed(store);
+  request.model = 'different-model'; request.thinking = 0;
+  assert.equal(store.getMapping(request).geminiConversationId, 'remote-one');
+  assert.equal(store.begin(request).mode, 'continued');
 });
-test('official host tool-result roles and its exact validator annotation preserve continuation', () => {
-  const store = new ContinuationStore(), base = input();
-  const call = { role: 'model', parts: [{
-    functionCall: { id: 'call-7', name: 'read_file', args: { Path: '/synthetic/item' } },
-  }] };
-  const request = seed(store, base, call);
-  request.hostContext.contents[1].parts[0].thoughtSignature = 'c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I=';
-  request.hostContext.contents[2] = { role: 'model', parts: [{ functionResponse: {
-    id: 'call-7', name: 'read_file', response: { output: 'actual synthetic observation' },
-  } }] };
-  const ticket = store.begin(request);
-  assert.equal(ticket.mode, 'continued');
-  assert.deepEqual(ticket.deltaContext.contents, request.hostContext.contents.slice(2));
-});
-test('unknown thought signatures and unlinked model tool results never continue', () => {
-  for (const invalid of ['signature', 'call-id', 'extra-text']) {
-    const store = new ContinuationStore(), base = input();
-    const call = { role: 'model', parts: [{ functionCall: { id: 'call-7', name: 'read_file', args: {} } }] };
-    const request = seed(store, base, call);
-    request.hostContext.contents[2] = { role: 'model', parts: [{ functionResponse: {
-      id: 'call-7', name: 'read_file', response: { output: 'real' },
-    } }] };
-    if (invalid === 'signature') request.hostContext.contents[1].parts[0].thoughtSignature = 'unrecognized-signature';
-    if (invalid === 'call-id') request.hostContext.contents[2].parts[0].functionResponse.id = 'unlinked-call';
-    if (invalid === 'extra-text') request.hostContext.contents[2].parts.push({ text: 'unaccepted assistant output' });
-    assert.equal(store.begin(request).mode, 'full', invalid);
+test('account and host conversation scopes stay isolated', () => {
+  const store = new ContinuationStore(), request = seed(store);
+  for (const field of ['accountId', 'conversationId']) {
+    const changed = { ...request, [field]: 'other-' + field };
+    assert.equal(store.getMapping(changed).status, 'unmapped');
+    assert.equal(store.begin(changed).mode, 'full');
   }
+  assert.equal(store.begin(request).mode, 'continued');
 });
-test('tool outcomes cannot repeat across user and model role representations', () => {
-  const store = new ContinuationStore(), base = input();
-  const call = { role: 'model', parts: [{ functionCall: { id: 'call-7', name: 'read_file', args: {} } }] };
-  const request = seed(store, base, call);
-  const parts = [{ functionResponse: { id: 'call-7', name: 'read_file', response: { output: 'actual' } } }];
-  request.hostContext.contents.splice(2, 1, { role: 'user', parts }, { role: 'model', parts: structuredClone(parts) });
-  assert.equal(store.begin(request).mode, 'full');
-});
-test('execution bookkeeping changes are sent losslessly without breaking continuity', () => {
-  const store = new ContinuationStore(), request = seed(store);
-  request.hostContext.labels.last_execution_id = 'second-execution';
-  const ticket = store.begin(request);
-  assert.equal(ticket.mode, 'continued');
-  assert.deepEqual(ticket.deltaContext.context.labels, request.hostContext.labels);
-});
-test('official host request IDs and step counters update without replaying stable project context', () => {
-  const store = new ContinuationStore(), request = seed(store);
-  request.hostContext.labels.request_id = 'second-request';
-  request.hostContext.labels.last_step_index = '15';
-  const ticket = store.begin(request);
-  assert.equal(ticket.mode, 'continued');
-  assert.deepEqual(ticket.deltaContext.context.labels, request.hostContext.labels);
-  assert.ok(!Object.hasOwn(ticket.deltaContext.context, 'systemInstruction'));
+test('long idle and 1000 turns never authorize a full replay', () => {
+  let now = 0;
+  const store = new ContinuationStore({ now: () => now, idleTtlMs: 1, maxAgeMs: 1, maxTurns: 1 });
+  let request = seed(store);
+  for (let i = 0; i < 1000; i++) {
+    now += 365 * 24 * 3600_000;
+    const ticket = store.begin(request);
+    assert.equal(ticket.mode, 'continued'); assert.equal(ticket.continuation.expectedConvId, 'remote-one');
+    assert.equal(store.commit(ticket, { handle: handle(), assistant }), true);
+    request = next(request);
+  }
+  assert.equal(store.getMapping(request).turns, 1001);
+  assert.equal(store.getMapping(request).expiresAt, null);
 });
 for (const [name, change] of [
-  ['system rules', request => { request.hostContext.systemInstruction.parts[0].text += ' changed'; }],
-  ['tool schema', request => { request.hostContext.tools.push({ changed: true }); }],
-  ['unknown metadata', request => { request.hostContext.unknownContext = 'new'; }],
-  ['unknown label', request => { request.hostContext.labels.unknown = 'new'; }],
-  ['edited user history', request => { request.hostContext.contents[0].parts[0].text = 'edited'; }],
-  ['changed accepted answer', request => { request.hostContext.contents[1].parts[0].text = 'rewritten'; }],
-  ['undo', request => { request.hostContext.contents.splice(1); }],
-]) test(`uses full context after ${name} changes`, () => {
-  const store = new ContinuationStore(), request = seed(store);
+  ['user', r => { r.hostContext.contents[0].parts[0].text = 'edited'; }],
+  ['assistant', r => { r.hostContext.contents[1].parts[0].text = 'edited'; }],
+  ['undo', r => { r.hostContext.contents.splice(1); }],
+]) test(`edited ${name} history blocks while retaining remote ID and safe progress`, () => {
+  const store = new ContinuationStore(), request = seed(store), before = progress(store.getMapping(request));
   change(request);
-  assert.equal(store.begin(request).mode, 'full');
+  assert.throws(() => store.begin(request), { code: 'CONTEXT_SYNC_REQUIRED' });
+  const mapping = blocked(store, request, 'history_changed');
+  assert.equal(mapping.geminiConversationId, 'remote-one'); assert.deepEqual(progress(mapping), before);
+  assert.throws(() => store.begin(next(input())), { code: 'CONTEXT_SYNC_REQUIRED' });
+  store.markPending({ ...request, geminiConversationId: 'remote-one' });
+  const ticket = store.begin(request); assert.equal(ticket.mode, 'resynced');
+  assert.equal(ticket.reason, 'manual_sync');
+  assert.equal(store.commit(ticket, { handle: handle(), assistant }), true);
+  assert.equal(store.begin(next(request)).mode, 'continued');
 });
-test('accounts, host conversations, models and thinking levels are isolated', () => {
-  for (const field of ['accountId', 'conversationId', 'model', 'thinking']) {
-    const store = new ContinuationStore(), request = seed(store);
-    request[field] = field === 'thinking' ? 2 : 'another-' + field;
-    assert.equal(store.begin(request).mode, 'full', field);
-  }
-});
-test('a second in-flight request for one key is rejected', () => {
+test('context changes and removals travel as delta without history replay', () => {
   const store = new ContinuationStore(), request = seed(store);
-  store.begin(request);
-  assert.throws(() => store.begin(request), { code: 'CONTINUATION_BUSY' });
+  request.hostContext.systemInstruction.parts[0].text = 'new private rules';
+  delete request.hostContext.tools;
+  request.hostContext.unknownMetadata = { private: 'secret-value' };
+  request.hostContext.labels.request_id = 'second-request';
+  const ticket = store.begin(request);
+  assert.equal(ticket.mode, 'continued');
+  assert.deepEqual(ticket.deltaContext.context, {
+    systemInstruction: request.hostContext.systemInstruction,
+    unknownMetadata: request.hostContext.unknownMetadata, labels: request.hostContext.labels,
+  });
+  assert.deepEqual(ticket.deltaContext.removedContextFields, ['tools']);
 });
-test('failure, cancellation and global clearing invalidate pending commits', () => {
-  for (const invalidate of [
-    (store, ticket) => store.abort(ticket),
-    store => store.invalidate({ accountId: 'account-one' }),
-    store => store.invalidate({ conversationId: 'host-one' }),
-    store => store.clear(),
-  ]) {
-    const store = new ContinuationStore(), request = input(), ticket = store.begin(request);
-    invalidate(store, ticket);
-    assert.equal(store.commit(ticket, { handle: handle(), assistant }), false);
-    assert.equal(store.begin(next(request)).mode, 'full');
+test('per-request labels are always forwarded even when otherwise identical', () => {
+  const store = new ContinuationStore(), request = seed(store), ticket = store.begin(request);
+  assert.deepEqual(ticket.deltaContext.context.labels, request.hostContext.labels);
+  assert.equal(ticket.deltaContext.context.systemInstruction, undefined);
+  ticket.deltaContext.context.labels.last_execution_id = 'mutated';
+  assert.equal(request.hostContext.labels.last_execution_id, 'first-execution');
+});
+test('explicit retry reuses the last confirmed prefix after a failed increment without full replay', () => {
+  const store = new ContinuationStore(), request = seed(store);
+  const before = store.getMapping(request), failed = store.begin(request);
+  store.abort(failed);
+  assert.throws(() => store.begin(request), { code: 'CONTEXT_SYNC_REQUIRED' });
+  store.allowRetry(request);
+  const retry = store.begin(request);
+  assert.equal(retry.mode, 'continued');
+  assert.equal(retry.continuation.expectedConvId, before.geminiConversationId);
+  assert.deepEqual(retry.deltaContext.contents, request.hostContext.contents.slice(-1));
+  assert.equal(store.getMapping(request).syncVersion, before.syncVersion);
+});
+test('explicit retry never overrides edited history or missing accepted handle', () => {
+  const store = new ContinuationStore(), request = seed(store);
+  request.hostContext.contents[0].parts[0].text = 'edited';
+  assert.throws(() => store.begin(request), { code: 'CONTEXT_SYNC_REQUIRED' });
+  store.allowRetry(request);
+  assert.throws(() => store.begin(request), { code: 'CONTEXT_SYNC_REQUIRED' });
+  const fresh = input('new'); store.abort(store.begin(fresh)); store.allowRetry(fresh);
+  assert.throws(() => store.begin(fresh), { code: 'CONTEXT_SYNC_REQUIRED' });
+});
+test('actual offered tool identities and host validator annotation remain mandatory', () => {
+  for (const mutation of ['none', 'signature', 'id', 'name', 'duplicate', 'extra-text']) {
+    const store = new ContinuationStore(), call = { role: 'model', parts: [{ functionCall: {
+      id: 'exact-ID/7', name: 'read_file', args: { Path: '/private/path' },
+    } }] }, request = seed(store, input(), call);
+    request.hostContext.contents[1].parts[0].thoughtSignature = mutation === 'signature'
+      ? 'unknown' : 'c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I=';
+    request.hostContext.contents[2] = { role: 'model', parts: [{ functionResponse: {
+      id: mutation === 'id' ? 'wrong' : 'exact-ID/7', name: mutation === 'name' ? 'wrong' : 'read_file',
+      response: { output: 'actual host observation' },
+    } }] };
+    if (mutation === 'duplicate') request.hostContext.contents.push(structuredClone(request.hostContext.contents[2]));
+    if (mutation === 'extra-text') request.hostContext.contents[2].parts.push({ text: 'unaccepted' });
+    if (mutation === 'none') assert.equal(store.begin(request).mode, 'continued');
+    else assert.throws(() => store.begin(request), { code: 'CONTEXT_SYNC_REQUIRED' }, mutation);
   }
 });
-test('only valid handles commit, buffers are copied and remote ID changes are rejected', () => {
-  const store = new ContinuationStore(), base = input(), ticket = store.begin(base), h = handle();
-  assert.equal(store.commit(ticket, { handle: h, assistant }), true);
-  h.bytes.fill(0);
-  const continued = store.begin(next(base));
-  assert.equal(continued.continuation.bytes.toString(), 'opaque-private-session');
-  assert.equal(store.commit(continued, { handle: handle('wrong-remote'), assistant }), false);
-  assert.equal(store.begin(next(next(base))).mode, 'full');
-});
-test('expiry, finite turn count and LRU capacity bound cursor reuse', () => {
-  let now = 0;
-  const store = new ContinuationStore({ now: () => now, idleTtlMs: 10, maxAgeMs: 30, maxTurns: 2, maxEntries: 2 });
-  const request = seed(store);
-  now = 11;
-  assert.equal(store.begin(request).mode, 'full');
-  store.clear(); now = 0;
-  const a = seed(store);
-  const t = store.begin(a);
-  store.commit(t, { handle: handle(), assistant });
-  assert.equal(store.begin(next(a)).mode, 'full');
-  store.clear();
-  seed(store, input('a')); seed(store, input('b')); seed(store, input('c'));
-  assert.equal(store.begin(next(input('a'))).mode, 'full');
-});
-test('media bypass does not reuse or retain a continuation', () => {
-  const store = new ContinuationStore(), base = input(), request = seed(store, base);
-  request.hostContext.contents.at(-1).parts.push({ inlineData: { mimeType: 'image/png', attachment: 1 } });
-  const ticket = store.begin(request);
-  assert.equal(ticket.mode, 'full');
+test('in-flight scope is busy across model changes and stale commits cannot restore it', () => {
+  const store = new ContinuationStore(), request = seed(store), ticket = store.begin(request);
+  assert.equal(store.getMapping(request).status, 'busy');
+  assert.throws(() => store.begin({ ...request, thinking: 2 }), { code: 'CONTINUATION_BUSY' });
+  assert.throws(() => store.markPending({ ...request, geminiConversationId: 'remote-one' }), { code: 'CONTINUATION_BUSY' });
+  store.invalidate(request);
   assert.equal(store.commit(ticket, { handle: handle(), assistant }), false);
-  assert.equal(store.begin(next(request)).mode, 'full');
+  assert.equal(store.begin(request).mode, 'full');
 });
-
-test('mapping lookup is exact, safe, read only and hides expired or exhausted cursors', () => {
-  let now = 0;
-  const store = new ContinuationStore({ now: () => now, idleTtlMs: 10, maxAgeMs: 15, maxTurns: 2 });
-  const base = input(), query = { accountId: base.accountId, conversationId: base.conversationId,
-    model: base.model, thinking: base.thinking };
-  assert.equal(typeof store.getMapping, 'function');
-  assert.deepEqual(store.getMapping(query), { ...query, status: 'unmapped', geminiConversationId: null, turns: 0, expiresAt: null, ...emptyProgress });
+test('failed or cancelled requests block the known scope instead of authorizing full fallback', () => {
+  for (const cancel of [(store, ticket) => store.abort(ticket), store => store.revokePending()]) {
+    const store = new ContinuationStore(), request = seed(store), before = progress(store.getMapping(request));
+    const ticket = store.begin(request); cancel(store, ticket);
+    assert.equal(store.commit(ticket, { handle: handle(), assistant }), false);
+    assert.equal(blocked(store, request).geminiConversationId, 'remote-one');
+    assert.deepEqual(progress(store.getMapping(request)), before);
+    assert.throws(() => store.begin(request), { code: 'CONTEXT_SYNC_REQUIRED' });
+    store.markPending({ ...request, geminiConversationId: 'remote-one' });
+    assert.equal(store.begin(request).mode, 'resynced');
+  }
+});
+test('even failed first initialization becomes known and requires explicit sync or reset', () => {
+  const store = new ContinuationStore(), request = input(), ticket = store.begin(request);
+  store.abort(ticket); assert.equal(blocked(store, request).geminiConversationId, null);
+  assert.throws(() => store.begin(request), { code: 'CONTEXT_SYNC_REQUIRED' });
+  assert.throws(() => store.markPending({ ...request, geminiConversationId: 'stale' }), { code: 'MAPPING_CHANGED' });
+  store.markPending({ ...request, geminiConversationId: null });
+  const synced = store.begin(request); assert.equal(synced.mode, 'full'); assert.equal(synced.reason, 'manual_sync');
+});
+test('invalid or missing handles retain progress and old remote ID but block future continuation', () => {
+  for (const invalidHandle of [undefined, { conversationId: 'remote-one', bytes: Buffer.alloc(0) }, handle('wrong-remote')]) {
+    const store = new ContinuationStore(), request = seed(store), before = progress(store.getMapping(request));
+    assert.equal(store.commit(store.begin(request), { handle: invalidHandle, assistant }), false);
+    const mapping = blocked(store, request, 'invalid_handle');
+    assert.equal(mapping.geminiConversationId, 'remote-one');
+    assert.equal(mapping.syncVersion, before.syncVersion);
+    assert.equal(mapping.syncedMessageCount, request.hostContext.contents.length);
+    assert.throws(() => store.begin(next(request)), { code: 'CONTEXT_SYNC_REQUIRED' });
+  }
+});
+test('invalid assistant blocks without recording a successful progress step', () => {
+  const store = new ContinuationStore(), request = seed(store), before = progress(store.getMapping(request));
+  assert.equal(store.commit(store.begin(request), { handle: handle(), assistant: { role: 'user', parts: [] } }), false);
+  assert.deepEqual(progress(blocked(store, request, 'invalid_assistant')), before);
+});
+test('handle buffers are copied at commit, begin and export', () => {
+  const store = new ContinuationStore(), request = input(), h = handle();
+  store.commit(store.begin(request), { handle: h, assistant }); h.bytes.fill(0);
+  const snapshot = store.exportState(); snapshot.records[0].handle.bytes = '';
+  const ticket = store.begin(next(request)); assert.equal(ticket.continuation.bytes.toString(), 'opaque-private-session');
+  ticket.continuation.bytes.fill(0); store.abort(ticket);
+  store.markPending({ ...request, geminiConversationId: 'remote-one' });
+  assert.equal(store.begin(next(request)).continuation.bytes.toString(), 'opaque-private-session');
+});
+test('unsupported media on an existing scope blocks until explicitly authorized sync', () => {
+  const store = new ContinuationStore(), request = seed(store);
+  request.hostContext.contents.at(-1).parts.push({ fileData: { mimeType: 'image/png', attachment: 1 } });
+  assert.throws(() => store.begin(request), { code: 'UNSUPPORTED_MEDIA_CONTINUATION' });
+  assert.equal(blocked(store, request, 'unsupported_media').geminiConversationId, 'remote-one');
+  store.markPending({ ...request, geminiConversationId: 'remote-one' });
+  const ticket = store.begin(request); assert.equal(ticket.mode, 'full'); assert.equal(ticket.reason, 'manual_sync');
+  assert.equal(store.commit(ticket, { handle: handle('media-remote'), assistant }), false);
+  assert.equal(blocked(store, request, 'unsupported_media').geminiConversationId, 'media-remote');
+});
+test('first media synchronization records progress even if no handle was returned', () => {
+  const store = new ContinuationStore(), request = input();
+  request.hostContext.contents[0].parts.push({ inlineData: { mimeType: 'image/png', attachment: 1 } });
+  assert.equal(store.commit(store.begin(request), { assistant }), false);
+  const mapping = blocked(store, request, 'unsupported_media');
+  assert.equal(mapping.geminiConversationId, null); assert.equal(mapping.syncVersion, 1);
+  store.markPending({ ...request, geminiConversationId: null });
+  assert.equal(store.begin(request).reason, 'manual_sync');
+});
+test('fingerprinted images continue in the same remote scope with only new attachments', () => {
+  const store = new ContinuationStore(), base = input();
+  base.hostContext.contents[0].parts.push({ inlineData: { mimeType: 'image/png', attachment: 1, sha256: 'a'.repeat(64) } });
   const request = seed(store, base);
-  const mapped = { ...query, status: 'mapped', geminiConversationId: 'remote-one', turns: 1,
-    expiresAt: new Date(10).toISOString(), ...emptyProgress, syncVersion: 1,
-    initializedAt: new Date(0).toISOString(), lastSyncedAt: new Date(0).toISOString(), syncedMessageCount: 1 };
-  assert.deepEqual(store.getMapping(query), mapped);
-  now = 9; assert.deepEqual(store.getMapping(query), mapped);
-  now = 10; assert.equal(store.getMapping(query).status, 'unmapped');
-  assert.equal(store.getMapping(query).geminiConversationId, null);
-  assert.equal(store.begin(request).mode, 'full');
-  store.clear(); now = 0;
-  const nextRequest = seed(store, base), ticket = store.begin(nextRequest);
-  assert.equal(store.getMapping(query).status, 'busy');
-  assert.equal(store.getMapping(query).geminiConversationId, 'remote-one');
-  assert.ok(!JSON.stringify(store.getMapping(query)).includes('opaque'));
-  store.commit(ticket, { handle: handle(), assistant });
-  assert.equal(store.getMapping(query).status, 'unmapped');
+  request.hostContext.contents.at(-1).parts.push({ inlineData: { mimeType: 'image/jpeg', attachment: 2, sha256: 'b'.repeat(64) } });
+  const ticket = store.begin(request); assert.equal(ticket.mode, 'continued');
+  assert.equal(ticket.deltaContext.contents[0].parts[1].inlineData.attachment, 2);
+  assert.equal(store.commit(ticket, { handle: handle(), assistant }), true);
+  const edited = next(request); edited.hostContext.contents[0].parts[1].inlineData.sha256 = 'c'.repeat(64);
+  assert.throws(() => store.begin(edited), { code: 'CONTEXT_SYNC_REQUIRED' });
 });
-test('precise invalidation preserves other model/thinking cursors and pending revocation preserves completed mappings', () => {
-  const store = new ContinuationStore(), base = input(), alternate = { ...input(), thinking: 2 };
-  const request = seed(store, base), other = seed(store, alternate);
-  store.invalidate({ accountId: base.accountId, conversationId: base.conversationId, model: base.model, thinking: 1 });
-  assert.equal(store.begin(request).mode, 'full');
-  const pending = store.begin(other);
-  assert.equal(pending.mode, 'continued');
-  const completed = input('completed'); seed(store, completed);
-  assert.equal(typeof store.revokePending, 'function');
-  store.revokePending();
-  assert.equal(store.commit(pending, { handle: handle(), assistant }), false);
-  assert.equal(store.begin(next(completed)).mode, 'continued');
-  const fresh = input('new'); store.begin(fresh);
-  assert.deepEqual(store.getMapping(fresh), { accountId: fresh.accountId, conversationId: fresh.conversationId,
-    model: fresh.model, thinking: fresh.thinking, status: 'busy', geminiConversationId: null, turns: 0, expiresAt: null, ...emptyProgress });
+test('capacity rejects new scopes without evicting completed or blocked mappings', () => {
+  const store = new ContinuationStore({ maxEntries: 2 }), a = seed(store, input('a')), b = seed(store, input('b'));
+  store.abort(store.begin(b));
+  assert.throws(() => store.begin(input('c')), { code: 'CONTINUATION_CAPACITY' });
+  assert.equal(store.getMapping(a).status, 'mapped'); assert.equal(store.getMapping(b).status, 'blocked');
+  assert.equal(store.begin(a).mode, 'continued');
 });
-
-const emptyProgress = { syncVersion: 0, initializedAt: null, lastSyncedAt: null,
-  lastIncrementalAt: null, syncedMessageCount: 0, syncPending: false };
-const progress = mapping => Object.fromEntries(Object.keys(emptyProgress).map(key => [key, mapping[key]]));
-test('manual sync queues idempotently without changing progress and replaces the exact accepted prefix', () => {
+test('explicit reset ignores stale model/thinking filters and only removes the selected account+CID', () => {
+  const store = new ContinuationStore(), request = seed(store); seed(store, input('other')); seed(store, input('host-one', 'other-account'));
+  const before = progress(store.getMapping(request));
+  store.invalidate({ ...request, model: 'stale', thinking: 999 });
+  assert.equal(store.getMapping(request).status, 'unmapped'); assert.deepEqual(progress(store.getMapping(request)), before);
+  assert.equal(store.getMapping(input('other')).status, 'mapped');
+  assert.equal(store.getMapping(input('host-one', 'other-account')).status, 'mapped');
+  assert.equal(store.exportState().records.length, 2); assert.equal(store.begin(request).mode, 'full');
+  store.invalidate(request, { forgetProgress: true }); assert.equal(store.getMapping(request).syncVersion, 0);
+});
+test('revokePending preserves completed mappings and clear is an explicit memory purge', () => {
+  const store = new ContinuationStore(), completed = seed(store, input('completed')), pending = store.begin(input('pending'));
+  store.revokePending(); assert.equal(store.commit(pending, { handle: handle(), assistant }), false);
+  assert.equal(store.begin(completed).mode, 'continued'); assert.equal(store.getMapping(input('pending')).status, 'blocked');
+  store.clear(); assert.deepEqual(store.exportState(), { version: 2, records: [] });
+});
+test('manual sync is idempotent and updates progress only after accepted response', () => {
   let now = 100;
-  const store = new ContinuationStore({ now: () => now }), base = input(), request = seed(store, base);
-  const query = { ...base, geminiConversationId: 'remote-one' };
-  const initial = { ...emptyProgress, syncVersion: 1, initializedAt: new Date(100).toISOString(),
-    lastSyncedAt: new Date(100).toISOString(), syncedMessageCount: 1 };
-  assert.deepEqual(progress(store.getMapping(base)), initial);
-  store.markPending(query); store.markPending(query);
-  assert.deepEqual(progress(store.getMapping(base)), { ...initial, syncPending: true });
-  request.hostContext.systemInstruction.parts[0].text = 'LATEST complete project rules';
-  now = 200;
-  const ticket = store.begin(request);
-  assert.equal(ticket.mode, 'resynced'); assert.equal(ticket.reason, 'manual_sync');
-  assert.equal(ticket.continuation.expectedConvId, 'remote-one');
-  assert.equal(ticket.continuation.bytes.toString(), 'opaque-private-session');
+  const store = new ContinuationStore({ now: () => now }), request = seed(store), before = progress(store.getMapping(request));
+  for (let i = 0; i < 2; i++) store.markPending({ ...request, geminiConversationId: 'remote-one' });
+  assert.equal(store.getMapping(request).syncPending, true); assert.deepEqual(progress(store.getMapping(request)), before);
+  now = 200; const ticket = store.begin(request); assert.equal(ticket.mode, 'resynced');
   assert.equal(store.commit(ticket, { handle: handle(), assistant }), true);
-  assert.deepEqual(progress(store.getMapping(base)), { ...initial, syncVersion: 2, initializedAt: new Date(200).toISOString(),
-    lastSyncedAt: new Date(200).toISOString(), syncedMessageCount: 3 });
-  now = 300;
-  const delta = store.begin(next(request)); assert.equal(delta.mode, 'continued');
-  assert.deepEqual(delta.deltaContext.contents, next(request).hostContext.contents.slice(-1));
-  store.commit(delta, { handle: handle(), assistant });
-  assert.deepEqual(progress(store.getMapping(base)), { ...initial, syncVersion: 2, initializedAt: new Date(200).toISOString(),
-    lastSyncedAt: new Date(300).toISOString(), lastIncrementalAt: new Date(300).toISOString(), syncedMessageCount: 5 });
+  const mapping = store.getMapping(request); assert.equal(mapping.syncVersion, 2);
+  assert.equal(mapping.initializedAt, new Date(200).toISOString()); assert.equal(mapping.lastIncrementalAt, null);
 });
-test('sync snapshots reject stale remote IDs, busy keys and expired cursors without affecting other scopes', () => {
-  let now = 0;
-  const store = new ContinuationStore({ now: () => now, idleTtlMs: 10 }), request = seed(store);
-  const other = { ...input(), thinking: 2 }; seed(store, other);
-  assert.throws(() => store.markPending({ ...input(), geminiConversationId: 'stale' }), { code: 'MAPPING_CHANGED' });
-  store.markPending({ ...input(), geminiConversationId: 'remote-one' });
-  assert.equal(store.getMapping(other).syncPending, false);
-  const ticket = store.begin(request);
-  assert.throws(() => store.markPending({ ...input(), geminiConversationId: 'remote-one' }), { code: 'CONTINUATION_BUSY' });
-  store.abort(ticket);
-  assert.equal(store.getMapping(input()).syncPending, false);
-  now = 10;
-  assert.throws(() => store.markPending({ ...other, geminiConversationId: 'remote-one' }), { code: 'MAPPING_NOT_FOUND' });
-  assert.equal(store.begin(next(other)).reason, 'expired');
+test('restart restores the exact ID, context hashes, offered calls and incremental prefix', () => {
+  const original = new ContinuationStore(), call = { role: 'model', parts: [{ functionCall: { id: 'call1', name: 'read_file', args: { secret: 'tool-argument' } } }] };
+  const request = seed(original, input(), call);
+  request.hostContext.contents.at(-1).parts = [{ functionResponse: { id: 'call1', name: 'read_file', response: { data: 'new outcome' } } }];
+  const snapshot = original.exportState(), restored = new ContinuationStore({ snapshot: JSON.parse(JSON.stringify(snapshot)) });
+  assert.equal(restored.getMapping(request).geminiConversationId, 'remote-one');
+  const ticket = restored.begin(request); assert.equal(ticket.mode, 'continued');
+  assert.deepEqual(ticket.deltaContext.contents, request.hostContext.contents.slice(-1));
+  assert.equal(ticket.deltaContext.context.systemInstruction, undefined);
 });
-test('expiry, failure, cancellation and invalidation retain only last successful safe progress', () => {
-  for (const invalidate of [(s, t) => s.abort(t), s => s.invalidate(input()), s => s.revokePending()]) {
-    let now = 0;
-    const store = new ContinuationStore({ now: () => now, idleTtlMs: 10 }), request = seed(store);
-    const before = progress(store.getMapping(input()));
-    store.markPending({ ...input(), geminiConversationId: 'remote-one' });
-    const ticket = store.begin(request); now = 1; invalidate(store, ticket);
-    assert.equal(store.commit(ticket, { handle: handle(), assistant }), false);
-    assert.equal(store.getMapping(input()).status, 'unmapped');
-    assert.deepEqual(progress(store.getMapping(input())), before);
-    const fresh = store.begin(request); now = 2; store.commit(fresh, { handle: handle('new-remote'), assistant });
-    assert.equal(store.getMapping(input()).syncVersion, 2);
-    assert.equal(store.getMapping(input()).initializedAt, new Date(2).toISOString());
-    now = 12;
-    assert.equal(store.getMapping(input()).status, 'unmapped');
-    assert.equal(store.getMapping(input()).lastSyncedAt, new Date(2).toISOString());
-    assert.equal(store.getMapping(input()).syncPending, false);
-    assert.ok(!JSON.stringify(store.getMapping(input())).includes('opaque'));
+test('persisted pending checkpoint restores interrupted blocked state and retains safe progress', () => {
+  for (const initialized of [false, true]) {
+    const store = new ContinuationStore(), request = initialized ? seed(store) : input();
+    const before = progress(store.getMapping(request)); store.begin(request);
+    const snapshot = store.exportState();
+    assert.equal(snapshot.records[0].accountId, request.accountId);
+    assert.equal(snapshot.records[0].conversationId, request.conversationId);
+    const restored = new ContinuationStore({ snapshot });
+    assert.deepEqual(progress(blocked(restored, request, 'interrupted')), before);
+    assert.equal(restored.getMapping(request).geminiConversationId, initialized ? 'remote-one' : null);
+    assert.throws(() => restored.begin(request), { code: 'CONTEXT_SYNC_REQUIRED' });
   }
 });
-test('manual sync never reuses expired handles or image contexts, and stale commits cannot restore progress', () => {
-  for (const kind of ['expired', 'media', 'wrong-remote']) {
-    let now = 0;
-    const store = new ContinuationStore({ now: () => now, idleTtlMs: 10 }), request = seed(store);
-    store.markPending({ ...input(), geminiConversationId: 'remote-one' });
-    if (kind === 'expired') now = 10;
-    if (kind === 'media') request.hostContext.contents.at(-1).parts.push({ fileData: { mimeType: 'image/png', attachment: 1 } });
+test('export contains bounded digests and opaque capabilities without prompt/history/context/tool arguments', () => {
+  const store = new ContinuationStore(), request = seed(store);
+  const serialized = JSON.stringify(store.exportState());
+  for (const value of ['private project rules', 'private first value', 'Remembered privately', 'first-execution', 'parts', 'contents']) assert.ok(!serialized.includes(value), value);
+  assert.ok(serialized.length < 12_000);
+  assert.equal(store.exportState().version, 2);
+  assert.equal(store.exportState().records[0].handle.bytes, Buffer.from('opaque-private-session').toString('base64'));
+  store.begin(request); assert.ok(!JSON.stringify(store.exportState()).includes('Continue.'));
+});
+test('hostile snapshots fail closed with a stable storage error', () => {
+  const store = new ContinuationStore(); seed(store); const valid = store.exportState();
+  const cases = [null, {}, { version: 1, records: [] }, { version: 2, records: {} },
+    { ...valid, surprise: true }, { version: 2, records: [...valid.records, ...valid.records] },
+    Object.assign(Object.create({ inherited: true }), valid)];
+  for (const mutate of [r => { r.handle.bytes = '%%%'; }, r => { r.handle.bytes = Buffer.alloc(4097).toString('base64'); },
+    r => { r.prefixHashes = ['not-a-hash']; }, r => { r.turns = -1; }, r => { r.accountId = ''; },
+    r => { r.status = 'unknown'; }, r => { r.extra = 'raw private data'; }, r => { r.toolCalls = Array(257).fill({ id: 'a', name: 'b' }); }]) {
+    const altered = structuredClone(valid); mutate(altered.records[0]); cases.push(altered);
+  }
+  for (const snapshot of cases) assert.throws(() => new ContinuationStore({ snapshot }), { code: 'CONTINUATION_STORAGE_INVALID' });
+  assert.throws(() => new ContinuationStore({ snapshot: valid, maxEntries: 0 }), TypeError);
+  const two = new ContinuationStore(); seed(two); seed(two, input('other'));
+  assert.throws(() => new ContinuationStore({ snapshot: two.exportState(), maxEntries: 1 }), { code: 'CONTINUATION_STORAGE_INVALID' });
+});
+
+test('snapshot validation rejects exotic arrays, symbols, accessors and inconsistent mapped cursors', () => {
+  const store = new ContinuationStore(); seed(store); const valid = store.exportState();
+  const cases = [];
+  for (const mutate of [
+    s => { s[Symbol('hidden')] = 'raw-private-data'; },
+    s => { s.records.extra = 'raw-private-data'; },
+    s => { Object.setPrototypeOf(s.records, class EvilArray extends Array {}.prototype); },
+    s => { s.records[0].prefixHashes = new Array(1); },
+    s => { s.records[0].toolCalls.extra = 'raw-private-data'; },
+    s => { s.records[0].contextFieldHashes[Symbol('hidden')] = 'raw-private-data'; },
+    s => { s.records[0].contextFieldHashes.tools = { toString: () => 'a'.repeat(64) }; },
+    s => { s.records[0].progress.syncVersion = 0; },
+    s => { s.records[0].prefixLength = 0; },
+  ]) { const altered = structuredClone(valid); mutate(altered); cases.push(altered); }
+  for (const snapshot of cases) assert.throws(() => new ContinuationStore({ snapshot }), { code: 'CONTINUATION_STORAGE_INVALID' });
+});
+test('failed first requests and known blocks survive repeated snapshot round trips', () => {
+  const first = new ContinuationStore(), request = input(); first.abort(first.begin(request));
+  const second = new ContinuationStore({ snapshot: first.exportState() });
+  second.markPending({ ...request, geminiConversationId: null });
+  const third = new ContinuationStore({ snapshot: second.exportState() });
+  assert.equal(third.begin(request).reason, 'manual_sync');
+  third.abort({}); // An unrelated late abort cannot remove or unlock the active scope.
+  assert.equal(third.getMapping(request).status, 'busy');
+});
+test('explicit failure blocking revokes pending work and preserves completed unrelated scopes', () => {
+  const store = new ContinuationStore(), request = seed(store), other = seed(store, input('other'));
+  const pending = store.begin(request); store.block({ accountId: request.accountId, conversationId: request.conversationId });
+  assert.equal(store.commit(pending, { handle: handle(), assistant }), false);
+  assert.equal(blocked(store, request, 'request_failed').geminiConversationId, 'remote-one');
+  assert.equal(store.begin(other).mode, 'continued');
+});
+
+test('manual resync identifies new attachment contents only when accepted history is unchanged', () => {
+  for (const edited of [false, true]) {
+    const store = new ContinuationStore(), base = input();
+    base.hostContext.contents[0].parts.push({ inlineData: { mimeType: 'image/png', attachment: 1, sha256: 'a'.repeat(64) } });
+    const request = seed(store, base);
+    request.hostContext.contents.at(-1).parts.push({ inlineData: { mimeType: 'image/png', attachment: 2, sha256: 'b'.repeat(64) } });
+    if (edited) request.hostContext.contents[0].parts[0].text = 'explicit edit';
+    store.markPending({ ...request, geminiConversationId: 'remote-one' });
     const ticket = store.begin(request);
-    if (kind === 'wrong-remote') {
-      assert.equal(store.commit(ticket, { handle: handle('wrong-remote'), assistant }), false);
-      assert.equal(store.getMapping(input()).syncVersion, 1);
-    } else {
-      assert.equal(ticket.mode, 'full'); assert.equal(ticket.reason, kind);
-      assert.equal(ticket.continuation, undefined);
-      store.abort(ticket);
-    }
+    assert.equal(ticket.mode, 'resynced');
+    assert.deepEqual(ticket.attachmentContents, edited ? request.hostContext.contents : request.hostContext.contents.slice(-1));
   }
 });
-test('safe progress survives cursor invalidation with its own bounded RAM capacity', () => {
-  const store = new ContinuationStore({ maxEntries: 2 });
-  for (const id of ['a', 'b', 'c']) { seed(store, input(id)); store.invalidate(input(id)); }
-  assert.deepEqual(progress(store.getMapping(input('a'))), emptyProgress);
-  for (const id of ['b', 'c']) assert.equal(store.getMapping(input(id)).syncVersion, 1);
-  store.clear();
-  assert.deepEqual(progress(store.getMapping(input('b'))), emptyProgress);
+
+test('oversized checkpoint metadata fails closed rather than exporting an unrestorable cursor', () => {
+  const store = new ContinuationStore(), base = input();
+  base.hostContext['x'.repeat(129)] = 'private metadata';
+  assert.throws(() => store.begin(base), { code: 'CONTEXT_CHECKPOINT_LIMIT' });
+  const ticket = store.begin(input());
+  const tooLarge = { role: 'model', parts: Array.from({ length: 256 }, (_, index) => ({
+    functionCall: { id: String(index).padStart(256, 'x'), name: 'y'.repeat(256), args: {} },
+  })) };
+  assert.equal(store.commit(ticket, { handle: handle(), assistant: tooLarge }), false);
+  blocked(store, input(), 'invalid_assistant');
+  assert.doesNotThrow(() => new ContinuationStore({ snapshot: store.exportState() }));
 });
 
-test('manual sync refuses edited, missing or branched accepted host history', () => {
-  for (const change of [r => { r.hostContext.contents[0].parts[0].text = 'edited'; },
-    r => { r.hostContext.contents[1].parts[0].text = 'changed answer'; },
-    r => { r.hostContext.contents.splice(1); }]) {
-    const store = new ContinuationStore(), request = seed(store);
-    store.markPending({ ...input(), geminiConversationId: 'remote-one' });
-    change(request);
-    const ticket = store.begin(request);
-    assert.equal(ticket.mode, 'full'); assert.equal(ticket.reason, 'history_changed');
-    assert.equal(ticket.continuation, undefined);
+test('malformed assistant content blocks the consumed head without throwing or permitting old reuse', () => {
+  for (const bad of [{ role: 'model', parts: [null] }, { role: 'model', parts: [{ text: 1n }] }]) {
+    const store = new ContinuationStore(), request = seed(store), ticket = store.begin(request);
+    assert.equal(store.commit(ticket, { handle: handle(), assistant: bad }), false);
+    blocked(store, request, 'invalid_assistant');
+    assert.throws(() => store.begin(request), { code: 'CONTEXT_SYNC_REQUIRED' });
   }
-});
-test('explicit progress purge removes only chosen scope and prevents revoked late commits', () => {
-  const store = new ContinuationStore(), request = seed(store); seed(store, input('other'));
-  const ticket = store.begin(request);
-  store.invalidate(input(), { forgetProgress: true });
-  assert.deepEqual(progress(store.getMapping(input())), emptyProgress);
-  assert.equal(store.getMapping(input('other')).syncVersion, 1);
-  assert.equal(store.commit(ticket, { handle: handle(), assistant }), false);
-  store.invalidate({}, { forgetProgress: true });
-  assert.deepEqual(progress(store.getMapping(input('other'))), emptyProgress);
-});
-
-test('bounded progress eviction preserves every still-live cursor version', () => {
-  const store = new ContinuationStore({ maxEntries: 2 }), live = seed(store, input('live'));
-  seed(store, input('retired')); store.invalidate(input('retired'));
-  seed(store, input('new'));
-  assert.equal(store.getMapping(input('live')).status, 'mapped');
-  assert.equal(store.getMapping(input('live')).syncVersion, 1);
-  assert.equal(store.getMapping(input('retired')).syncVersion, 0);
-  const ticket = store.begin(live); store.commit(ticket, { handle: handle(), assistant });
-  assert.equal(store.getMapping(input('live')).syncVersion, 1);
-});
-test('default RAM progress history is bounded to at most 64 safe scoped records', () => {
-  const store = new ContinuationStore();
-  for (let i = 0; i < 66; i++) { seed(store, input(String(i))); store.invalidate(input(String(i))); }
-  assert.deepEqual(progress(store.getMapping(input('0'))), emptyProgress);
-  assert.deepEqual(progress(store.getMapping(input('1'))), emptyProgress);
-  for (let i = 2; i < 66; i++) assert.equal(store.getMapping(input(String(i))).syncVersion, 1);
-});
-
-test('manual resync preserves the original remote conversation maximum age', () => {
-  let now = 0;
-  const store = new ContinuationStore({ now: () => now, idleTtlMs: 100, maxAgeMs: 10 });
-  const request = seed(store);
-  now = 5; store.markPending({ ...input(), geminiConversationId: 'remote-one' });
-  const ticket = store.begin(request); assert.equal(ticket.mode, 'resynced');
-  assert.equal(store.commit(ticket, { handle: handle(), assistant }), true);
-  assert.equal(store.getMapping(input()).turns, 2);
-  assert.equal(store.getMapping(input()).expiresAt, new Date(10).toISOString());
-  now = 10;
-  assert.equal(store.getMapping(input()).status, 'unmapped');
-  const fresh = store.begin(next(request));
-  assert.equal(fresh.mode, 'full'); assert.equal(fresh.reason, 'expired');
-  assert.equal(fresh.continuation, undefined);
-});
-test('manual resync consumes a remote turn and cannot extend its maximum turn count', () => {
-  const store = new ContinuationStore({ maxTurns: 2 }), request = seed(store);
-  store.markPending({ ...input(), geminiConversationId: 'remote-one' });
-  const ticket = store.begin(request); assert.equal(ticket.mode, 'resynced');
-  assert.equal(store.commit(ticket, { handle: handle(), assistant }), true);
-  assert.equal(store.getMapping(input()).status, 'unmapped');
-  assert.equal(store.getMapping(input()).syncVersion, 2);
-  const fresh = store.begin(next(request));
-  assert.equal(fresh.mode, 'full'); assert.equal(fresh.reason, 'expired');
-  assert.equal(fresh.continuation, undefined);
-});
-test('queueing manual sync never refreshes an idle cursor lifetime', () => {
-  let now = 0;
-  const store = new ContinuationStore({ now: () => now, idleTtlMs: 10 }), request = seed(store);
-  now = 9; store.markPending({ ...input(), geminiConversationId: 'remote-one' });
-  assert.equal(store.getMapping(input()).expiresAt, new Date(10).toISOString());
-  now = 10;
-  assert.equal(store.getMapping(input()).status, 'unmapped');
-  const fresh = store.begin(request);
-  assert.equal(fresh.mode, 'full'); assert.equal(fresh.reason, 'expired');
 });

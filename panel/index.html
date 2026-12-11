@@ -76,6 +76,7 @@
         <span id="accounts-count" class="count-pill">0</span>
         <span id="accounts-alert-dot" class="alert-dot" hidden aria-label="有账号需重新授权"></span>
       </button>
+      <button id="tab-logs" class="tab" role="tab" aria-selected="false" aria-controls="panel-logs" tabindex="-1" type="button">请求日志</button>
     </div>
 
     <div id="panel-session" class="tab-panel takeover-sections" role="tabpanel" aria-labelledby="tab-session">
@@ -148,14 +149,6 @@
         </dl>
         <p id="mapping-help" class="hint" aria-live="polite">下次发送时创建并完整初始化。</p>
       </section>
-
-      <section class="card request-card" aria-labelledby="activity-title" aria-live="polite">
-        <div class="section-heading">
-          <h2 id="activity-title">最近请求</h2>
-          <span class="request-state"><span id="request-spinner" class="request-spinner" aria-hidden="true" hidden></span><span id="activity-origin" class="badge">尚无请求</span></span>
-        </div>
-        <p id="activity" class="muted">开启后，继续在 Antigravity 原聊天框发送消息。</p>
-      </section>
     </div>
 
     <div id="panel-accounts" class="tab-panel" role="tabpanel" aria-labelledby="tab-accounts" hidden>
@@ -168,6 +161,18 @@
           <p class="muted">尚未添加账号。</p>
         </div>
         <p class="hint">显示 Gemini 官方已用比例；窗口刷新不保证额度立即回满；刷新额度不会切换接管账号。</p>
+      </section>
+    </div>
+
+    <div id="panel-logs" class="tab-panel" role="tabpanel" aria-labelledby="tab-logs" hidden>
+      <section id="request-card" class="card request-card" aria-labelledby="activity-title" aria-live="polite">
+        <div class="section-heading">
+          <h2 id="activity-title">请求日志</h2>
+          <span class="request-state"><span id="request-spinner" class="request-spinner" aria-hidden="true" hidden></span><span id="activity-origin" class="badge">尚无请求</span></span>
+        </div>
+        <p id="activity" class="muted">开启后，继续在 Antigravity 原聊天框发送消息。</p>
+        <div id="request-log" class="request-log" aria-label="逐次请求测量记录"></div>
+        <p class="hint">展示当前账号与会话最近 20 次请求；本进程最多保留 100 条统计。字节与耗时不代表额度计费，未测得的数据保持未知。</p>
       </section>
     </div>
 

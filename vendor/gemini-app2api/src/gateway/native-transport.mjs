@@ -145,7 +145,8 @@ export function openDirectTurn(
   let wire = buildTurnWire(initial, textBytes);
   const requestBytes = wire.length;
   const note = (name, values) => observeNative(diagnostic, 'event', name, values);
-  note('transport_open', { mode: modeCategory, thinking: thinkingLevel, timeoutMs, bytes: requestBytes });
+  note('transport_open', { mode: modeCategory, thinking: thinkingLevel, timeoutMs, bytes: requestBytes,
+    promptBytes: textBytes.length });
   let client,
     socket,
     connectionEnd = null,

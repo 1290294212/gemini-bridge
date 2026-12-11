@@ -37,6 +37,12 @@ are copied. Each `VENDORED.json` lists the copied source files.
 - NativeDirectProvider owns bounded native evidence checks. Its upload transport
   can retry image uploads after a reset; this adapter disables the blob cache so
   stale blob recovery cannot trigger an additional generation.
+- Additional local diagnostics in `src/native-provider.mjs` and
+  `src/gateway/native-evidence.mjs` project identity failures to fixed enums and
+  known model names. They do not retain raw attribution text or relax model,
+  thinking, wire completion, or tool validation. `src/gateway/native-transport.mjs`
+  adds final UTF-8 prompt byte length to the existing `transport_open` diagnostic
+  event so request logs measure the text actually sent after image preparation.
 
 ## Antigravity add model
 
@@ -64,11 +70,13 @@ paths are packaged.
 
 The adapter uses the pinned provider's existing per-turn `captureContinuation`,
 `continuation`, and `wireMessages` interfaces. `src/continuation.mjs` adds a
-bounded, process-local cursor store scoped to the host conversation, account,
-model and thinking level; it does not enable the provider constructor's
+bounded cursor store scoped to the host conversation and account, with private
+on-disk checkpoints managed by `src/session-persistence.mjs`; it does not enable the provider constructor's
 unsupported global `continuation` switch. Only strictly validated replies seed
-new handles. Historical prefix changes invalidate a cursor and generation
-failures are never automatically replayed.
+new handles. Time, turn counts, process restarts, or model/thinking changes do not
+authorize full history replay. Historical prefix changes block the known mapping
+until explicit user recovery. Generation failures are never automatically
+replayed; explicit retry may use the last verified parent after checking history.
 
 The prefix checker accepts either the exact emitted native assistant content or
 that content with the host's observed fixed `skip_thought_signature_validator`
@@ -77,13 +85,14 @@ signatures, rewrite arguments, or change tool identities. Native tool outcomes
 may use the host's `model` role only when linked to the prior offered call.
 The observed per-request labels `last_execution_id`, `request_id`, and
 `last_step_index` are excluded from the static signature and forwarded intact
-in each delta. Other metadata changes force full context synchronization.
+in each delta. Other non-history context changes are sent as explicit field
+updates/removals. Full synchronization requires first use or explicit user action.
 
 ## Adapter compatibility note
 
 `src/gemini.mjs` serializes the complete host context and converted tool schemas
-using standard JSON Unicode escapes for case-insensitive `doc` references in
-catalogs and project rules, plus `Google Sheets` and `/gsheets`. This covers
+using standard JSON Unicode escapes for case-insensitive `doc` and `youtu` references in
+catalogs, project rules and historical source, plus `Google Sheets` and `/gsheets`. This covers
 observed catalog spellings such as `Google Docs` and `/gdocs`, and technical
 documentation references in project rules. Parsing the serialized JSON reproduces
 every original key and value exactly; source objects, call IDs, arguments, and
@@ -91,3 +100,9 @@ the trusted plain-text output protocol remain unchanged. This preserves catalog
 information while addressing an observed unfinished native-turn behavior. The
 upstream cause is unknown. Native tools remain disabled, and actual model
 completion plus actual wire termination are still required.
+
+The trusted output protocol requests one exact fenced JSON assistant message to
+preserve source-code characters from provider display/math transformations.
+`decodeAssistant` removes only this precise framing or accepts legacy bare JSON,
+then uses the existing bounded JSON and offered-tool schema validators. It does
+not search prose, repair malformed escapes, or execute provider tools.

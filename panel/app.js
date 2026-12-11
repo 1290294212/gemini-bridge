@@ -10,6 +10,8 @@ let loginEpoch = 0;
 let activeTab = 'session';
 let loadEpoch = 0;
 let selectionExpanded = false;
+let lastRequestLogKey = '';
+const tabNames = ['session', 'accounts', 'logs'];
 const initialQuotaRequested = new Set();
 const refreshingAccounts = new Set();
 
@@ -28,16 +30,14 @@ function notice(message, error = false) {
 }
 
 function switchTab(tab) {
-  activeTab = tab === 'accounts' ? 'accounts' : 'session';
-  const isSession = activeTab === 'session';
-  $('tab-session').classList.toggle('active', isSession);
-  $('tab-accounts').classList.toggle('active', !isSession);
-  $('tab-session').setAttribute('aria-selected', String(isSession));
-  $('tab-accounts').setAttribute('aria-selected', String(!isSession));
-  $('tab-session').setAttribute('tabindex', isSession ? '0' : '-1');
-  $('tab-accounts').setAttribute('tabindex', !isSession ? '0' : '-1');
-  $('panel-session').hidden = !isSession;
-  $('panel-accounts').hidden = isSession;
+  activeTab = tabNames.includes(tab) ? tab : 'session';
+  for (const name of tabNames) {
+    const selected = activeTab === name;
+    $(`tab-${name}`).classList.toggle('active', selected);
+    $(`tab-${name}`).setAttribute('aria-selected', String(selected));
+    $(`tab-${name}`).setAttribute('tabindex', selected ? '0' : '-1');
+    $(`panel-${name}`).hidden = !selected;
+  }
 }
 
 async function api(route, body = {}) {
@@ -81,8 +81,8 @@ function currentMapping() {
 function canResetMapping() {
   const mapping = currentMapping();
   return !working && !state?.closing && state?.host.status === 'idle' && state.host.canSwitch
-    && !isSelectionDirty() && mapping?.status === 'mapped'
-    && typeof mapping.geminiConversationId === 'string' && mapping.geminiConversationId.length > 0;
+    && !isSelectionDirty() && ['mapped', 'blocked'].includes(mapping?.status)
+    && (mapping.status === 'blocked' || typeof mapping.geminiConversationId === 'string' && mapping.geminiConversationId.length > 0);
 }
 
 function renderEditor() {
@@ -91,23 +91,95 @@ function renderEditor() {
   $('edit-selection').textContent = selectionExpanded ? '收起' : activeBinding() ? '编辑' : '配置';
 }
 
+function renderRequestLog() {
+  const container = $('request-log');
+  if (!container) return;
+  const records = Array.isArray(state?.requestLog) ? state.requestLog.slice(0, 20) : [];
+  const key = JSON.stringify(records);
+  if (lastRequestLogKey === key) return;
+  lastRequestLogKey = key;
+  const openIds = new Set([...container.children].filter(node => node.open).map(node => node.dataset.requestId));
+  container.replaceChildren();
+  const number = value => Number.isFinite(value) ? new Intl.NumberFormat('en-US').format(value) : '未测得';
+  const bytes = value => Number.isFinite(value) ? `${number(value)} B` : '未测得';
+  const duration = value => Number.isFinite(value) ? `${number(value)} ms` : '未测得';
+  const pair = (left, right) => `${number(left)} / ${number(right)}`;
+  const checked = value => value === true ? '通过' : value === false ? '未通过' : '未测得';
+  const modes = { full: '首次初始化', continued: '增量续接', resynced: '手动全量同步' };
+  const reasons = { first_request: '首次建立映射', matched_history: '沿用已确认历史',
+    manual_sync: '用户安排同步', no_host_session: '宿主未提供会话 ID' };
+  const statuses = { running: '请求中', succeeded: '成功', failed: '失败', blocked: '已拦截' };
+  const identityFailures = { mode_mismatch: '模型模式不符', attribution_mismatch: '归属模型不符',
+    fallback: '上游启用回退', provider_reason: '上游报告降级', missing_identity: '缺少身份信息' };
+  const attributionModels = { 'gemini-neon': 'Gemini Neon', 'gemini-carbon': 'Gemini Carbon',
+    'gemini-hydrogen': 'Gemini Hydrogen', 'gemini-flash-lite': 'Gemini Flash Lite', unknown: '未知' };
+  for (const [index, record] of records.entries()) {
+    const detail = document.createElement('details');
+    detail.className = 'request-detail';
+    detail.dataset.requestId = record.id;
+    detail.open = openIds.has(record.id) || index === 0 && openIds.size === 0;
+    const summary = document.createElement('summary');
+    const mode = record.mode === 'full' && record.reason === 'manual_sync' ? '手动重新初始化'
+      : modes[record.mode] || (record.providerAttempts === 0 && record.status !== 'running' ? '未发送' : '等待测量');
+    summary.textContent = `#${record.sequence} ${statuses[record.status] || '未知'} · ${mode} · ${bytes(record.sentPromptBytes)} · ${duration(record.totalMs)}`;
+    const grid = document.createElement('dl'); grid.className = 'request-metrics';
+    const fields = [
+      ['时间', record.startedAt ? date(record.startedAt) : '未测得'],
+      ['账号模型 / 思考', `${modelName(record.model)} / ${record.thinking === 2 ? '深入' : '标准'}`],
+      ['请求方式', mode], ['方式原因', reasons[record.reason] || '未测得'],
+      ['发送提示文本', bytes(record.sentPromptBytes)], ['全量对照文本', bytes(record.fullPromptBytes)],
+      ['宿主入站请求', bytes(record.hostBytes)], ['上游请求载荷', bytes(record.actualWireBytes)],
+      ['历史 / 新增消息', pair(record.historyMessages, record.newMessages)],
+      ['历史图片 / 本次附件', pair(record.historyImages, record.newImages)],
+      ['本次图片原始字节', bytes(record.uploadedImageBytes)], ['响应文本', bytes(record.responseBytes)],
+      ['首个响应头', duration(record.firstResponseMs)], ['总耗时', duration(record.totalMs)],
+      ['上游请求次数', number(record.providerAttempts)], ['工具调用数', number(record.toolCalls)],
+      ['模型完成 / 流结束', `${checked(record.modelCompleted)} / ${checked(record.wireEnded)}`],
+      ['上游回退', record.fallback === 1 ? '是' : record.fallback === 0 ? '否' : '未测得'],
+      ['降级原因代码', number(record.downgradeReason)],
+      ['身份校验失败', Object.hasOwn(identityFailures, record.identityFailure) ? identityFailures[record.identityFailure] : '未测得'],
+      ['归属模型', Object.hasOwn(attributionModels, record.attributionModel) ? attributionModels[record.attributionModel] : '未测得'],
+      ['Gemini 会话', record.remoteConversationId || '未测得'],
+      ['同步版本', record.syncVersion ? `v${record.syncVersion}` : '未测得'],
+    ];
+    if (record.code) fields.push(['错误代码', record.code]);
+    if (record.toolProtocolReason) fields.push(['格式错误原因', record.toolProtocolReason]);
+    for (const [label, value] of fields) {
+      const row = document.createElement('div'), term = document.createElement('dt'), description = document.createElement('dd');
+      term.textContent = label; description.textContent = value;
+      row.append(term, description); grid.append(row);
+    }
+    detail.append(summary, grid); container.append(detail);
+  }
+  if (!records.length) {
+    const empty = document.createElement('p'); empty.className = 'hint'; empty.textContent = '尚无逐次记录；下一次请求会自动显示测量结果。';
+    container.append(empty);
+  }
+}
+
 function renderMapping() {
   const saved = activeBinding(), mapping = currentMapping();
+  const mediaSynced = mapping?.nonReusableReason === 'media' && mapping.syncVersion > 0;
   $('mapping-account').textContent = saved
     ? `${name(accountById(saved.accountId))} · ${modelName(saved.model)} · ${saved.thinking === 2 ? '深入' : '标准'}`
     : '尚未配置接管账号';
   $('mapping-host-id').textContent = conversationId || '—';
-  $('mapping-id').textContent = mapping?.geminiConversationId || '—';
+  $('mapping-id').textContent = mapping?.geminiConversationId || mapping?.lastGeminiConversationId
+    || (mediaSynced ? '服务未返回会话 ID' : '—');
   const status = !conversationId ? '未关联' : !saved ? '未配置'
-    : mapping?.status === 'mapped' ? '已映射' : mapping?.status === 'busy' ? '请求中' : '待建立';
+    : mapping?.status === 'mapped' ? '已映射' : mapping?.status === 'busy' ? '请求中'
+    : mapping?.status === 'blocked' ? '需确认同步'
+    : mediaSynced ? '已同步（全量）' : '待建立';
   $('mapping-status').textContent = status;
-  $('mapping-status').className = 'badge' + (status === '已映射' ? ' badge-ok' : status === '请求中' ? ' badge-warn' : '');
+  $('mapping-status').className = 'badge' + (status === '已映射' || status === '已同步（全量）'
+    ? ' badge-ok' : status === '请求中' || status === '需确认同步' ? ' badge-warn' : '');
   const version = Number.isSafeInteger(mapping?.syncVersion) && mapping.syncVersion > 0 ? mapping.syncVersion : 0;
   $('mapping-version').textContent = version ? `v${version}` : '未初始化';
   for (const [id, field] of [['mapping-initialized', 'initializedAt'], ['mapping-last-sync', 'lastSyncedAt'],
     ['mapping-last-incremental', 'lastIncrementalAt']]) {
     $(id).textContent = mapping?.[field] ? date(mapping[field]) : '—';
   }
+  if (mediaSynced && !mapping.lastIncrementalAt) $('mapping-last-incremental').textContent = '暂无（全量模式）';
   $('mapping-progress').textContent = version
     ? `已确认同步 ${mapping.syncedMessageCount ?? 0} 条宿主消息` : '尚未同步';
   $('sync-context').textContent = mapping?.syncPending ? '已安排同步' : '上下文同步';
@@ -116,6 +188,8 @@ function renderMapping() {
     : mapping?.syncPending ? '下次发送时完整同步最新上下文，成功后恢复增量。'
     : mapping?.status === 'mapped' ? '历史匹配时只发送增量。怀疑上下文缺失时，可手动安排同步。'
     : mapping?.status === 'busy' ? '当前请求处理中，完成后更新映射。'
+    : mapping?.status === 'blocked' ? '无法确认安全续接，不会自动发送全量上下文。请手动同步上下文，或取消映射后新建会话。'
+    : mediaSynced ? '上下文已完整同步。历史含图片，当前展示最近成功会话；下次发送仍全量同步。'
     : version ? '以上为最近成功同步进度；下次发送时创建并完整初始化。'
     : '下次发送时创建并完整初始化。';
 }
@@ -230,7 +304,6 @@ function renderButtons() {
     $('apply-selection').textContent = '已保存生效';
     $('apply-selection').disabled = true;
   }
-
   $('add-account').disabled = working;
   $('cancel').hidden = !state.enabled || state.host.status === 'idle';
   $('cancel').disabled = working || !saved;
@@ -299,6 +372,7 @@ function renderState() {
 
   const requesting = state.request?.status === 'running';
   $('request-spinner').hidden = !requesting;
+  $('request-card')?.classList?.toggle('is-running', requesting);
   if (requesting) {
     $('activity-origin').textContent = '请求中';
     $('activity-origin').className = 'badge badge-accent';
@@ -314,10 +388,10 @@ function renderState() {
     const toolsText = recent.toolNames?.length ? ` · 调用 ${recent.toolNames.length} 项原生工具` : '';
     const session = recent.session;
     const reduction = session?.fullBytes > 0
-      ? Math.round(100 * Math.max(0, 1 - session.wireBytes / session.fullBytes)) : 0;
+      ? Math.floor(1000 * Math.max(0, 1 - session.wireBytes / session.fullBytes)) / 10 : 0;
     const sessionText = session?.mode === 'continued'
       ? ` · 会话续接 · 提示文本减少 ${reduction}%`
-      : session?.mode === 'resynced' ? (session.reusable ? ' · 完整上下文同步成功' : ' · 同步映射未提交，下次发送完整初始化')
+      : session?.mode === 'resynced' ? (session.reusable ? ' · 完整上下文同步成功' : ' · 同步映射未提交，需手动确认恢复')
       : session?.mode === 'full' ? ' · 完整上下文' : '';
     $('activity').textContent = `${modelName(recent.model)} · ${date(recent.at || recent.completedAt || recent.timestamp)} · 已通过响应校验${toolsText}${sessionText}`;
   } else {
@@ -328,6 +402,7 @@ function renderState() {
 
   renderBanners();
   renderMapping();
+  renderRequestLog();
   renderButtons();
 }
 
@@ -503,6 +578,7 @@ async function load() {
       state.host = { ...state.host, status: 'unknown', canSwitch: false };
       state.request = { status: 'idle', startedAt: null, model: null };
       $('request-spinner').hidden = true;
+      $('request-card')?.classList?.toggle('is-running', false);
       $('activity-origin').textContent = '状态未知';
       $('activity-origin').className = 'badge badge-warn';
       $('activity').textContent = '暂时无法确认当前请求状态。';
@@ -519,14 +595,17 @@ function selected() {
   return { accountId: $('execution-account').value, model: $('model').value, thinking: Number($('thinking').value) };
 }
 
-$('tab-accounts').onclick = () => switchTab('accounts');
-$('tab-session').onclick = () => switchTab('session');
-$('tab-accounts').addEventListener('keydown', event => {
-  if (event.key === 'ArrowLeft') { switchTab('session'); $('tab-session').focus(); }
-});
-$('tab-session').addEventListener('keydown', event => {
-  if (event.key === 'ArrowRight') { switchTab('accounts'); $('tab-accounts').focus(); }
-});
+for (const [index, name] of tabNames.entries()) {
+  $(`tab-${name}`).onclick = () => switchTab(name);
+  $(`tab-${name}`).addEventListener('keydown', event => {
+    const next = event.key === 'ArrowLeft' ? tabNames[index - 1]
+      : event.key === 'ArrowRight' ? tabNames[index + 1] : null;
+    if (!next) return;
+    event.preventDefault();
+    switchTab(next);
+    $(`tab-${next}`).focus();
+  });
+}
 switchTab('session');
 $('go-add-account').onclick = () => { switchTab('accounts'); openLogin(); };
 $('notice-close').onclick = () => notice('');

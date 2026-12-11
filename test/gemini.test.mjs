@@ -74,7 +74,29 @@ test('same host conversation continues with only new contents and captures fresh
   assert.ok(!JSON.stringify(second).includes('private-opaque-handle'));
   assert.ok(!JSON.stringify(second).includes('private-remote-conversation'));
 });
-test('invalid assistant JSON never commits an apparently complete continuation handle', async () => {
+test('changing explicit model and thinking uses the same remote ID and sends only a delta', async () => {
+  const seen = [], modes = [3, 8], levels = [2, 1], models = ['gemini-neon', 'gemini-carbon'];
+  const gemini = createGemini({ getAccessToken: async () => 'fixture', provider: { async runTurn(...request) {
+    const index = seen.push(request) - 1;
+    return complete(undefined, {
+      continuationHandle: sessionHandle(), model: models[index], resolvedModeCategory: modes[index],
+      thinkingLevel: levels[index], attribution: `Used 4 ${index === 0 ? 'Neon' : 'Carbon'} model`,
+      nativeEvidence: { phase: 'validate', wireEnded: true, modelCompleted: true, observedMode: modes[index],
+        observedThinking: levels[index], upstreamHttpStatus: 200, grpcStatus: 0 },
+    });
+  } } });
+  const input = body(), options = { conversationId: 'same-scope-model-switch' };
+  const first = await gemini.generate('a', input, options);
+  const switched = { ...options, model: 'gemini-carbon', thinking: 1 };
+  const second = await gemini.generate('a', followedBy(input, first.response), switched);
+  assert.equal(second.model, 'gemini-carbon'); assert.equal(second.session.mode, 'continued');
+  assert.equal(seen[1][3].continuation.expectedConvId, 'private-remote-conversation');
+  assert.match(seen[1][3].wireMessages[0].content, /HOST_CONTEXT_DELTA/);
+  assert.doesNotMatch(seen[1][3].wireMessages[0].content, /FULL SYSTEM|first task/);
+  assert.equal(gemini.getMapping({ accountId: 'a', ...switched }).syncVersion, 1);
+  assert.equal(gemini.getMapping({ accountId: 'a', ...options }).geminiConversationId, 'private-remote-conversation');
+});
+test('invalid assistant JSON blocks replay until explicit sync authorizes a fresh initialization', async () => {
   const seen = [];
   const provider = { async runTurn(...args) {
     seen.push(args);
@@ -83,10 +105,18 @@ test('invalid assistant JSON never commits an apparently complete continuation h
   const gemini = createGemini({ getAccessToken: async () => 'fixture', provider }), input = body();
   await assert.rejects(gemini.generate('a', input, { conversationId: 'host-one' }), code('INVALID_TOOL_JSON'));
   assert.equal(seen[0][3].captureContinuation, true);
-  await gemini.generate('a', input, { conversationId: 'host-one' });
+  const query = { accountId: 'a', conversationId: 'host-one', geminiConversationId: null };
+  assert.equal(gemini.getMapping(query).status, 'blocked');
+  assert.equal(gemini.getMapping(query).geminiConversationId, null);
+  await assert.rejects(gemini.generate('a', input, query), code('CONTEXT_SYNC_REQUIRED'));
+  assert.equal(seen.length, 1);
+  gemini.requestContextSync(query);
+  const synced = await gemini.generate('a', input, query);
+  assert.equal(synced.session.mode, 'full'); assert.equal(synced.session.reason, 'manual_sync');
   assert.equal(seen[1][3].continuation, undefined);
+  assert.equal(gemini.getMapping(query).status, 'mapped');
 });
-test('failed delta makes one provider request and explicit next attempt starts from full history', async () => {
+test('failed delta blocks retries and explicit sync recovers the existing remote conversation', async () => {
   const seen = [];
   const provider = { async runTurn(...args) {
     seen.push(args);
@@ -98,8 +128,19 @@ test('failed delta makes one provider request and explicit next attempt starts f
   await assert.rejects(gemini.generate('a', next, options), code('CONTINUATION_STALE_HANDLE'));
   assert.equal(seen.length, 2);
   assert.ok(seen[1][3].continuation);
-  await gemini.generate('a', next, options);
-  assert.equal(seen.length, 3); assert.equal(seen[2][3].continuation, undefined);
+  await assert.rejects(gemini.generate('a', next, options), code('CONTEXT_SYNC_REQUIRED'));
+  assert.equal(seen.length, 2);
+  const query = { accountId: 'a', ...options, geminiConversationId: 'private-remote-conversation' };
+  assert.equal(gemini.getMapping(query).status, 'blocked');
+  assert.equal(gemini.getMapping(query).geminiConversationId, query.geminiConversationId);
+  gemini.requestContextSync(query);
+  const synced = await gemini.generate('a', next, options);
+  assert.equal(seen.length, 3); assert.equal(synced.session.mode, 'resynced');
+  assert.equal(seen[2][3].continuation.expectedConvId, query.geminiConversationId);
+  assert.match(seen[2][3].wireMessages[0].content, /FULL SYSTEM|first task/);
+  const continued = await gemini.generate('a', followedBy(next, synced.response), options);
+  assert.equal(continued.session.mode, 'continued');
+  assert.doesNotMatch(seen[3][3].wireMessages[0].content, /FULL SYSTEM|first task/);
 });
 test('clearContinuations revokes pending replies and existing account cursors', async () => {
   const { gemini, seen } = fake(complete(undefined, { continuationHandle: sessionHandle() }));
@@ -109,7 +150,56 @@ test('clearContinuations revokes pending replies and existing account cursors', 
   await gemini.generate('a', followedBy(input, first.response), options);
   assert.equal(seen[1][3].continuation, undefined);
 });
-test('preflight cancellation and invalid requests discard a prior cursor', async () => {
+test('changed rules and tools travel as explicit deltas without another full initialization', async () => {
+  const { gemini, seen } = fake(complete(undefined, { continuationHandle: sessionHandle() }));
+  const input = body(), options = { conversationId: 'stable-lease' }, first = await gemini.generate('a', input, options);
+  const latest = followedBy(input, first.response);
+  latest.systemInstruction.parts[0].text = 'NEW RULE VALUE ONLY';
+  latest.tools[0].functionDeclarations.push(tool('new_declared_tool'));
+  delete latest.generationConfig;
+  const second = await gemini.generate('a', latest, options);
+  assert.equal(second.session.mode, 'continued');
+  assert.ok(seen[1][3].continuation);
+  const wire = seen[1][3].wireMessages[0].content;
+  assert.match(wire, /NEW RULE VALUE ONLY|new_declared_tool/);
+  assert.match(wire, /removedContextFields/);
+  assert.doesNotMatch(wire, /first task|real previous result/);
+  assert.match(wire, /AVAILABLE_TOOLS_UPDATE/);
+});
+
+test('uncertain failed requests never silently authorize a complete replay on retry', async () => {
+  const seen = [];
+  const provider = { async runTurn(...args) {
+    seen.push(args);
+    if (seen.length === 2) throw Object.assign(Error('fixture-timeout'), { code: 'NATIVE_TURN_TIMEOUT' });
+    return complete(undefined, { continuationHandle: sessionHandle() });
+  } };
+  const gemini = createGemini({ getAccessToken: async () => 'fixture', provider }), input = body(),
+    options = { conversationId: 'failure-cost-guard' }, query = { accountId: 'a', ...options,
+      model: 'gemini-neon', thinking: 2, geminiConversationId: 'private-remote-conversation' };
+  const first = await gemini.generate('a', input, options), latest = followedBy(input, first.response);
+  await assert.rejects(gemini.generate('a', latest, options), code('NATIVE_TURN_TIMEOUT'));
+  await assert.rejects(gemini.generate('a', latest, options), code('CONTEXT_SYNC_REQUIRED'));
+  assert.equal(seen.length, 2);
+  assert.equal(gemini.getMapping(query).status, 'blocked');
+  gemini.requestContextSync(query);
+  const synced = await gemini.generate('a', latest, options);
+  assert.equal(synced.session.mode, 'resynced');
+  assert.equal(seen.length, 3);
+});
+
+test('durable checkpoints are flushed before generation and persistence failure makes no request', async () => {
+  const order = [], store = new (await import('../src/continuation.mjs')).ContinuationStore();
+  store.flush = async () => { order.push('flush'); };
+  const gemini = createGemini({ getAccessToken: async () => 'fixture', continuationStore: store,
+    provider: { async runTurn() { order.push('generate'); return complete(undefined, { continuationHandle: sessionHandle() }); } } });
+  await gemini.generate('a', body(), { conversationId: 'durable-order' });
+  assert.deepEqual(order, ['flush', 'generate', 'flush']);
+  store.flush = async () => { throw Object.assign(Error('private-disk-error'), { code: 'CONTINUATION_STORAGE_FAILED' }); };
+  await assert.rejects(gemini.generate('a', body(), { conversationId: 'durable-other' }), code('CONTINUATION_STORAGE_FAILED'));
+  assert.equal(order.filter(value => value === 'generate').length, 1);
+});
+test('preflight cancellation and invalid requests block a known scope until explicit reset', async () => {
   for (const invalid of ['cancelled', 'invalid-input']) {
     const { gemini, seen } = fake(complete(undefined, { continuationHandle: sessionHandle() }));
     const input = body(), options = { conversationId: 'host-one' }, first = await gemini.generate('a', input, options);
@@ -117,8 +207,16 @@ test('preflight cancellation and invalid requests discard a prior cursor', async
     const controller = new AbortController(); controller.abort();
     await assert.rejects(gemini.generate('a', invalid === 'invalid-input' ? {} : request,
       { ...options, ...(invalid === 'cancelled' ? { signal: controller.signal } : {}) }));
-    await gemini.generate('a', request, options);
+    const query = { accountId: 'a', ...options };
+    assert.equal(gemini.getMapping(query).status, 'blocked', invalid);
+    assert.equal(gemini.getMapping(query).geminiConversationId, 'private-remote-conversation', invalid);
+    await assert.rejects(gemini.generate('a', request, options), code('CONTEXT_SYNC_REQUIRED'));
+    assert.equal(seen.length, 1, invalid);
+    gemini.clearContinuations(query);
+    const reset = await gemini.generate('a', request, options);
+    assert.equal(reset.session.mode, 'full', invalid);
     assert.equal(seen[1][3].continuation, undefined, invalid);
+    assert.match(seen[1][1].messages[0].content, /FULL SYSTEM|first task/);
   }
 });
 const code = expected => error => error.code === expected;
@@ -180,6 +278,56 @@ test('project documentation spellings use the same lossless compatibility encodi
   const hostJson = prepared.prompt.split('\n\nHOST_CONTEXT:\n')[1].split('\n\nAVAILABLE_TOOLS:\n')[0];
   assert.deepEqual(JSON.parse(hostJson), prepared.hostContext);
   assert.doesNotMatch(hostJson, /doc/i);
+});
+
+test('video hostnames in historical source text are losslessly escaped', () => {
+  const fixture = {
+    contents: [{ role: 'model', parts: [{
+      functionResponse: { id: 'YouTube-result-7', name: 'read_file', response: {
+        output: "const hosts = new Set(['youtube.com', 'www.youtube.com', 'youtu.be']);\nYouTube / YOUTUBE / YouTuBe",
+        originalEscapes: String.raw`"youtu.be" \\youtu.be \u0079outu.be`,
+        unicode: '中文与表情 🌉', untouched: { nil: null, count: 17, enabled: true },
+      } },
+    }] }],
+    'YouTube metadata': { url: 'https://youtu.be/example', symbol: 'extractPublicYouTubeVideoId' },
+  };
+  const original = structuredClone(fixture), serialized = serializeContext(fixture);
+  assert.deepEqual(JSON.parse(serialized), original);
+  assert.deepEqual(fixture, original);
+  assert.doesNotMatch(serialized, /youtu/i);
+  assert.ok(serialized.includes('\\u0079outu.be'));
+  assert.ok(serialized.includes('\\u0059ouTube'));
+});
+
+test('native full, incremental and resynced requests preserve video source results with compatible spelling', async () => {
+  const { gemini, seen } = await wireFixture({ withContinuation: true });
+  const input = body(), options = { conversationId: 'video-host-history' };
+  input.systemInstruction.parts.push({ text: 'YouTube URL parsing is source text.' });
+  input.tools[0].functionDeclarations[0].description = 'Keep youtube.com and youtu.be values exactly.';
+  input.contents[2].parts[0].functionResponse.response.source = "const host = 'youtu.be';";
+  const original = structuredClone(input);
+  const first = await gemini.generate('a', input, options);
+  const fullWire = seen.turns[0].messages[0].content;
+  assert.doesNotMatch(fullWire, /youtu/i);
+  assert.deepEqual(JSON.parse(fullWire.split('\n\nHOST_CONTEXT:\n')[1].split('\n\nAVAILABLE_TOOLS:\n')[0]), original);
+  assert.deepEqual(input, original);
+
+  const next = followedBy(input, first.response, 'Preserve the source string https://youtu.be/example.');
+  const second = await gemini.generate('a', next, options);
+  assert.equal(second.session.mode, 'continued');
+  const deltaWire = seen.turns[1].messages[0].content;
+  assert.doesNotMatch(deltaWire, /youtu/i);
+  assert.equal(JSON.parse(deltaWire.split('HOST_CONTEXT_DELTA:\n')[1]).contents.at(-1).parts[0].text,
+    next.contents.at(-1).parts[0].text);
+
+  gemini.requestContextSync({ accountId: 'a', ...options, model: 'gemini-neon', thinking: 2,
+    geminiConversationId: 'fixture-remote-conversation' });
+  const latest = followedBy(next, second.response, 'Continue the YouTube parser task without changing any URL.');
+  const third = await gemini.generate('a', latest, options);
+  assert.equal(third.session.mode, 'resynced');
+  const syncedWire = seen.turns[2].messages[0].content;
+  assert.doesNotMatch(syncedWire, /youtu/i);
+  assert.deepEqual(JSON.parse(syncedWire.split('\n\nHOST_CONTEXT:\n')[1].split('\n\nAVAILABLE_TOOLS:\n')[0]), latest);
 });
 
 test('escapes host context and offered schemas separately while preserving all semantic values', async () => {
@@ -273,12 +421,33 @@ for (const [name, message, expected] of [
   await assert.rejects(gemini.generate('a', body()), code(expected));
 });
 
-test('rejects duplicate JSON keys, incomplete JSON, markdown wrapping, and bounded output overflow', async () => {
+test('rejects duplicate JSON keys, incomplete JSON, extra markdown, and bounded output overflow', async () => {
   for (const text of ['{"role":"assistant","role":"user","content":"x"}', '{"role":"assistant"',
-    '```json\n{"role":"assistant","content":"x"}\n```', JSON.stringify({ role: 'assistant', content: 'x'.repeat(262144) })]) {
+    'Here is the answer:\n```json\n{"role":"assistant","content":"x"}\n```', JSON.stringify({ role: 'assistant', content: 'x'.repeat(262144) })]) {
     const { gemini } = fake(complete(undefined, { content: text }));
     await assert.rejects(gemini.generate('a', body()), code('INVALID_TOOL_JSON'));
   }
+});
+
+test('explicit JSON code framing preserves source characters without repairing or rewriting tool arguments', async () => {
+  const actual = { ...args, TaskName: "$('mapping-id').textContent = mapping?.geminiConversationId || '—'; $('next');",
+    Metadata: { regexp: String.raw`\s+`, literalFence: '```json', multiline: 'first\nsecond' } };
+  const exact = toolMessage([call('manage_task', actual)]);
+  const { gemini } = fake(complete(undefined, { content: '```json\n' + JSON.stringify(exact) + '\n```' }));
+  const result = await gemini.generate('a', body());
+  assert.deepEqual(plain(result.response.candidates[0].content.parts[0].functionCall.args), actual);
+  assert.match(prepareRequest(body()).prompt, /exactly one.*JSON code block/i);
+});
+
+test('JSON code framing never accepts malformed escapes, duplicate keys, extra blocks or undeclared tools', async () => {
+  for (const text of [
+    '```json\n{"role":"assistant","content":"bad\\vert{}"}\n```',
+    '```json\n{"role":"assistant","role":"user","content":"x"}\n```',
+    '```json\n{"role":"assistant","content":"x"}\n```\n{"extra":"output"}',
+    '```json\n{"role":"assistant","content":"x"}\n```\n```json\n{}\n```',
+  ]) await assert.rejects(fake(complete(undefined, { content: text })).gemini.generate('a', body()), code('INVALID_TOOL_JSON'));
+  await assert.rejects(fake(complete(undefined, { content: '```json\n' +
+    JSON.stringify(toolMessage([call('undeclared_tool')])) + '\n```' })).gemini.generate('a', body()), code('UNDECLARED_TOOL'));
 });
 
 test('enforces host tool choice and preserves all offered schemas under allowed-name restrictions', async () => {
@@ -454,12 +623,15 @@ test('preserves requested names from parametersJsonSchema and more than 64 decla
 async function wireFixture({ text = JSON.stringify({ role: 'assistant', content: 'Actual fixture answer.' }),
   mode = 3, thinking = 2, complete = true, end = true, failOpen = false,
   endDelayMs = 0, terminalHttpStatus = 200, timeoutMs = 1000, withContinuation = false,
+  attribution, fallback, downgradeReason,
   remoteForTurn = () => 'fixture-remote-conversation' } = {}) {
   const { lengthDelimited: m, varintField: v } = await import('../vendor/gemini-app2api/native-wire/protobuf.mjs');
   const seen = { tokens: [], turns: [], uploads: [], cancelled: 0 };
   const frame = m(1003, m(1, Buffer.concat([
     m(1, m(2, m(1, Buffer.from(text)))), v(41, mode), v(42, thinking),
-    v(9, Number(complete)), m(30, Buffer.from(`Used 4 ${mode === 8 ? 'Carbon' : mode === 1 ? 'Hydrogen' : 'Neon'} model`)),
+    v(9, Number(complete)), m(30, Buffer.from(attribution ?? `Used 4 ${mode === 8 ? 'Carbon' : mode === 1 ? 'Hydrogen' : 'Neon'} model`)),
+    ...(fallback === undefined ? [] : [v(11, fallback)]),
+    ...(downgradeReason === undefined ? [] : [v(31, downgradeReason)]),
   ])));
   const gemini = createGemini({
     timeoutMs,
@@ -535,6 +707,91 @@ test('real provider forwards decoded image bytes and uploaded attachments', asyn
   assert.match(seen.turns[0].messages[0].content, /FULL SYSTEM/);
 });
 
+test('verified image initialization retains a lease and text followups never upload historical images again', async () => {
+  const input = body(), image = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  input.contents.at(-1).parts.push({ inlineData: { mimeType: 'image/png', data: image } });
+  const { gemini, seen } = await wireFixture({ withContinuation: true });
+  const options = { conversationId: 'host-image-history' }, query = { accountId: 'a', ...options, model: 'gemini-neon', thinking: 2 };
+  const first = await gemini.generate('a', input, options);
+  const mapping = gemini.getMapping(query);
+  assert.equal(first.evidence.modelCompleted, true); assert.equal(first.evidence.wireEnded, true);
+  assert.equal(first.session.reusable, true); assert.equal(mapping.status, 'mapped');
+  assert.equal(mapping.syncVersion, 1); assert.equal(mapping.syncedMessageCount, input.contents.length);
+  assert.equal(mapping.geminiConversationId, 'fixture-remote-conversation');
+  const second = await gemini.generate('a', followedBy(input, first.response), options);
+  assert.ok(seen.turns[1].continuation);
+  assert.equal(seen.uploads.length, 1);
+  assert.deepEqual(seen.turns.map(turn => turn.images.length), [1, 0]);
+  assert.equal(gemini.getMapping(query).syncVersion, 1);
+  assert.equal(second.session.mode, 'continued');
+  assert.equal(second.session.wireBytes, Buffer.byteLength(seen.turns[1].messages[0].content));
+  assert.ok(second.session.wireBytes < first.session.wireBytes / 2);
+});
+
+test('replaced historical image bytes block continuation until explicit snapshot sync reuploads the changed image', async () => {
+  const input = body(), image = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  input.contents.at(-1).parts.push({ inlineData: { mimeType: 'image/png', data: image } });
+  const prepared = prepareRequest(input);
+  assert.match(prepared.hostContext.contents.at(-1).parts.at(-1).inlineData.sha256, /^[a-f0-9]{64}$/);
+  const { gemini, seen } = await wireFixture({ withContinuation: true });
+  const options = { conversationId: 'image-edit' }, first = await gemini.generate('a', input, options);
+  const changed = followedBy(input, first.response);
+  changed.contents.at(-3).parts.at(-1).inlineData.data = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC';
+  const query = { accountId: 'a', ...options, geminiConversationId: 'fixture-remote-conversation' };
+  await assert.rejects(gemini.generate('a', changed, options), code('CONTEXT_SYNC_REQUIRED'));
+  assert.equal(seen.turns.length, 1); assert.equal(seen.uploads.length, 1);
+  assert.equal(gemini.getMapping(query).status, 'blocked');
+  assert.equal(gemini.getMapping(query).geminiConversationId, query.geminiConversationId);
+  gemini.requestContextSync(query);
+  const later = await gemini.generate('a', changed, options);
+  assert.equal(later.session.mode, 'resynced'); assert.equal(later.session.reason, 'manual_sync');
+  assert.ok(Buffer.isBuffer(seen.turns[1].continuation));
+  assert.equal(seen.uploads.length, 2); assert.equal(seen.uploads[1].length, 1);
+  assert.deepEqual(seen.uploads[1][0].data, Buffer.from(changed.contents.at(-3).parts.at(-1).inlineData.data, 'base64'));
+  const continued = await gemini.generate('a', followedBy(changed, later.response), options);
+  assert.equal(continued.session.mode, 'continued');
+  assert.equal(seen.uploads.length, 2); assert.deepEqual(seen.turns[2].images, []);
+});
+
+test('new image delta uploads only new bytes and manual resync never reuploads unchanged image history', async () => {
+  const input = body(), image = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  input.contents.at(-1).parts.push({ inlineData: { mimeType: 'image/png', data: image } });
+  const { gemini, seen } = await wireFixture({ withContinuation: true });
+  const options = { conversationId: 'image-delta' }, query = { accountId: 'a', ...options,
+    model: 'gemini-neon', thinking: 2, geminiConversationId: 'fixture-remote-conversation' };
+  const first = await gemini.generate('a', input, options), secondBody = followedBy(input, first.response);
+  secondBody.contents.at(-1).parts.push({ inlineData: { mimeType: 'image/png',
+    data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC' } });
+  const second = await gemini.generate('a', secondBody, options);
+  assert.equal(second.session.mode, 'continued');
+  assert.equal(seen.turns[1].images.length, 1); assert.equal(seen.uploads[1].length, 1);
+  assert.ok(Buffer.isBuffer(seen.turns[1].continuation));
+  assert.equal(gemini.getMapping(query).geminiConversationId, 'fixture-remote-conversation');
+  assert.equal(second.session.wireBytes, Buffer.byteLength(seen.turns[1].messages[0].content));
+  gemini.requestContextSync(query);
+  const thirdBody = followedBy(secondBody, second.response), third = await gemini.generate('a', thirdBody, options);
+  assert.equal(third.session.mode, 'resynced');
+  assert.deepEqual(seen.turns.map(turn => turn.images.length), [1, 1, 0]);
+  assert.equal(seen.uploads.length, 2);
+  assert.equal(gemini.getMapping(query).syncVersion, 2);
+});
+
+test('JSON data shaped like an attachment inside a tool observation never reuploads an old image', async () => {
+  const input = body(), image = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  input.contents.at(-1).parts.push({ inlineData: { mimeType: 'image/png', data: image } });
+  const { gemini, seen } = fake(complete(toolMessage([call()]), { continuationHandle: sessionHandle() }));
+  const options = { conversationId: 'image-shaped-json' }, first = await gemini.generate('a', input, options);
+  const next = followedBy(input, first.response);
+  next.contents.at(-1).parts.unshift({ functionResponse: {
+    id: 'EXACT-call-ID:7', name: 'manage_task',
+    response: { observedJson: { inlineData: { attachment: 1, sha256: 'a'.repeat(64) } } },
+  } });
+  const second = await gemini.generate('a', next, options);
+  assert.equal(second.session.mode, 'continued');
+  assert.equal(typeof seen[1][1].messages[0].content, 'string');
+  assert.ok(!seen[1][1].messages[0].content.includes('data:image/'));
+});
+
 test('never retries a generation after a provider transport failure', async () => {
   const { gemini, seen } = await wireFixture({ failOpen: true });
   await assert.rejects(gemini.generate('a', body()), code('NATIVE_CONNECTION_FAILED'));
@@ -574,6 +831,57 @@ test('requests strict wire completion on every native provider turn', async () =
   assert.equal(seen[0][3].requireWireCompletion, true);
 });
 
+test('safe adapter failures preserve only the known JSON parser reason', async () => {
+  const { gemini } = fake(complete(undefined, { content: '{"role":"assistant","content":"bad\\vert{}"}' }));
+  await assert.rejects(gemini.generate('a', body()), error => {
+    assert.equal(error.code, 'INVALID_TOOL_JSON');
+    assert.equal(error.nativeEvidence.toolProtocolReason, 'invalid_escape');
+    assert.ok(!JSON.stringify(error).includes('bad'));
+    return true;
+  });
+  const hostile = createGemini({ getAccessToken: async () => 'fixture', provider: { async runTurn() {
+    throw Object.assign(Error('private-model-output'), { code: 'INVALID_TOOL_JSON',
+      toolProtocolReason: 'private-model-output', nativeEvidence: { wireEnded: false } });
+  } } });
+  await assert.rejects(hostile.generate('a', body()), error => {
+    assert.ok(!JSON.stringify(error).includes('private-model-output')); return true;
+  });
+});
+
+test('request observer uses final transport prompt bytes after provider processing', async () => {
+  const events = [];
+  const provider = { async runTurn(accountId, request, delta, options) {
+    options.nativeDiagnostic.event('transport_open', { bytes: 900, promptBytes: 486 });
+    options.nativeDiagnostic.event('peer_headers', { httpStatus: 200 });
+    return complete();
+  } };
+  const gemini = createGemini({ getAccessToken: async () => 'fixture', provider });
+  await gemini.generate('a', body(), { onRequestMetrics: event => events.push(event) });
+  const metrics = Object.assign({}, ...events);
+  assert.equal(metrics.sentPromptBytes, 486);
+  assert.equal(metrics.actualWireBytes, 900);
+  assert.equal(metrics.providerAttempts, 1);
+  assert.equal(metrics.responseBytes, Buffer.byteLength(JSON.stringify({ role: 'assistant', content: 'Done.' })));
+});
+
+test('model rejection preserves bounded identity evidence in the request observer without raw attribution', async () => {
+  const events = [];
+  const { gemini } = await wireFixture({ attribution: 'Used Hydrogen model — private-extra-text' });
+  await assert.rejects(gemini.generate('a', body(), { onRequestMetrics: value => events.push(value) }), error => {
+    assert.equal(error.code, 'MODEL_DOWNGRADE_REJECTED');
+    assert.equal(error.nativeEvidence.observedMode, 3);
+    assert.equal(error.nativeEvidence.identityFailure, 'attribution_mismatch');
+    assert.equal(error.nativeEvidence.attributionModel, 'gemini-hydrogen');
+    assert.ok(!JSON.stringify(error).includes('private-extra-text'));
+    return true;
+  });
+  const measured = Object.assign({}, ...events);
+  assert.equal(measured.observedMode, 3);
+  assert.equal(measured.identityFailure, 'attribution_mismatch');
+  assert.equal(measured.attributionModel, 'gemini-hydrogen');
+  assert.ok(!JSON.stringify(measured).includes('private-extra-text'));
+});
+
 test('strict native mode waits past upstream grace and uses the actual wire end', async () => {
   // Upstream compatibility grace is 2s. The adapter must observe this later end.
   const { gemini, seen } = await wireFixture({ endDelayMs: 2050, timeoutMs: 4000 });
@@ -602,10 +910,10 @@ test('mapping adapter exposes safe state and exact reset sends full context whil
   assert.ok(seen[3][3].continuation);
 });
 test('revoking pending adapter tickets prevents a late provider reply resurrecting its cursor', async () => {
-  let release, entered;
+  let release, entered, calls = 0;
   const ready = new Promise(resolve => { entered = resolve; }), gate = new Promise(resolve => { release = resolve; });
   const gemini = createGemini({ getAccessToken: async () => 'fixture', provider: { async runTurn() {
-    entered(); await gate; return complete(undefined, { continuationHandle: sessionHandle() });
+    calls++; entered(); await gate; return complete(undefined, { continuationHandle: sessionHandle() });
   } } });
   assert.equal(typeof gemini.revokePendingContinuations, 'function');
   const query = { accountId: 'a', conversationId: 'host-one', model: 'gemini-neon', thinking: 2 };
@@ -613,16 +921,32 @@ test('revoking pending adapter tickets prevents a late provider reply resurrecti
   assert.equal(gemini.getMapping(query).status, 'busy');
   gemini.revokePendingContinuations(); release();
   assert.equal((await generating).session.reusable, false);
-  assert.equal(gemini.getMapping(query).status, 'unmapped');
+  assert.equal(gemini.getMapping(query).status, 'blocked');
+  assert.equal(gemini.getMapping(query).geminiConversationId, null);
+  await assert.rejects(gemini.generate('a', body(), query), code('CONTEXT_SYNC_REQUIRED'));
+  assert.equal(calls, 1);
+  gemini.requestContextSync({ ...query, geminiConversationId: null });
+  const synced = await gemini.generate('a', body(), query);
+  assert.equal(calls, 2); assert.equal(synced.session.mode, 'full');
+  assert.equal(synced.session.reason, 'manual_sync'); assert.equal(gemini.getMapping(query).status, 'mapped');
 });
 
-test('preflight failure for one thinking level preserves a completed cursor for another level', async () => {
+test('preflight failure at a different thinking level blocks the shared account and CID scope', async () => {
   const { gemini, seen } = fake(complete(undefined, { continuationHandle: sessionHandle() }));
   const input = body(), options = { conversationId: 'host-one' }, first = await gemini.generate('a', input, options);
   const controller = new AbortController(); controller.abort();
   await assert.rejects(gemini.generate('a', input, { ...options, thinking: 1, signal: controller.signal }));
-  await gemini.generate('a', followedBy(input, first.response), options);
+  const query = { accountId: 'a', ...options, geminiConversationId: 'private-remote-conversation' };
+  assert.equal(gemini.getMapping({ ...query, thinking: 1 }).status, 'blocked');
+  assert.equal(gemini.getMapping({ ...query, thinking: 2 }).geminiConversationId, query.geminiConversationId);
+  const latest = followedBy(input, first.response);
+  await assert.rejects(gemini.generate('a', latest, options), code('CONTEXT_SYNC_REQUIRED'));
+  assert.equal(seen.length, 1);
+  gemini.requestContextSync({ ...query, thinking: 1 });
+  const recovered = await gemini.generate('a', latest, options);
+  assert.equal(recovered.session.mode, 'resynced');
   assert.ok(seen[1][3].continuation);
+  assert.equal(seen[1][3].continuation.expectedConvId, query.geminiConversationId);
 });
 
 test('manual sync queues without generation then sends complete latest context once to the same provider conversation', async () => {
@@ -676,7 +1000,7 @@ test('actual native transport receives same-conversation full resync and returns
   assert.doesNotMatch(seen.turns[2].messages[0].content, /COMPLETE FRESH HOST RULES/);
 });
 test('failed or rejected manual sync never advances successful metadata or retries the request', async () => {
-  for (const failure of ['transport', 'incomplete', 'downgrade', 'schema', 'remote']) {
+  for (const failure of ['transport', 'incomplete', 'downgrade', 'schema']) {
     let calls = 0;
     const gemini = createGemini({ getAccessToken: async () => 'fixture', provider: { async runTurn() {
       calls++;
@@ -685,47 +1009,73 @@ test('failed or rejected manual sync never advances successful metadata or retri
         ...(failure === 'incomplete' ? { incomplete: true } : {}),
         ...(failure === 'downgrade' ? { model: 'wrong-model' } : {}),
         ...(failure === 'schema' ? { content: 'not-json' } : {}),
-        ...(failure === 'remote' ? { continuationHandle: { ...sessionHandle(), conversationId: 'wrong-remote' } } : {}),
       } : {}) });
     } } });
     const options = { conversationId: 'host-one' }, input = body(), query = { accountId: 'a', ...options,
       model: 'gemini-neon', thinking: 2, geminiConversationId: 'private-remote-conversation' };
     const first = await gemini.generate('a', input, options), before = gemini.getMapping(query);
     gemini.requestContextSync(query);
-    if (failure === 'remote') assert.equal((await gemini.generate('a', followedBy(input, first.response), options)).session.reusable, false);
-    else await assert.rejects(gemini.generate('a', followedBy(input, first.response), options));
+    const latest = followedBy(input, first.response);
+    await assert.rejects(gemini.generate('a', latest, options));
     const after = gemini.getMapping(query);
     for (const key of ['syncVersion', 'initializedAt', 'lastSyncedAt', 'lastIncrementalAt', 'syncedMessageCount']) {
       assert.equal(after[key], before[key], failure + ' ' + key);
     }
-    assert.equal(after.status, 'unmapped'); assert.equal(after.syncPending, false); assert.equal(calls, 2);
+    assert.equal(after.status, 'blocked'); assert.equal(after.syncPending, false); assert.equal(calls, 2);
+    assert.equal(after.geminiConversationId, query.geminiConversationId);
+    await assert.rejects(gemini.generate('a', latest, options), code('CONTEXT_SYNC_REQUIRED'));
+    assert.equal(calls, 2);
+    gemini.requestContextSync(query);
+    const recovered = await gemini.generate('a', latest, options);
+    assert.equal(recovered.session.mode, 'resynced'); assert.equal(calls, 3);
+    assert.equal(gemini.getMapping(query).syncVersion, before.syncVersion + 1);
   }
 });
 
 test('actual native resync rejects a different remote ID before committing successful progress', async () => {
   const { gemini, seen } = await wireFixture({ withContinuation: true,
-    remoteForTurn: turn => turn === 1 ? 'fixture-remote-conversation' : 'wrong-remote' });
+    remoteForTurn: turn => turn === 2 ? 'wrong-remote' : 'fixture-remote-conversation' });
   const input = body(), options = { conversationId: 'host-one' }, query = { accountId: 'a', ...options,
     model: 'gemini-neon', thinking: 2, geminiConversationId: 'fixture-remote-conversation' };
   const first = await gemini.generate('a', input, options), before = gemini.getMapping(query);
   gemini.requestContextSync(query);
-  await assert.rejects(gemini.generate('a', followedBy(input, first.response), options), code('CONTINUATION_STALE_HANDLE'));
+  const latest = followedBy(input, first.response);
+  await assert.rejects(gemini.generate('a', latest, options), code('CONTINUATION_STALE_HANDLE'));
   assert.equal(seen.turns.length, 2); assert.equal(gemini.getMapping(query).syncVersion, before.syncVersion);
-  assert.equal(gemini.getMapping(query).status, 'unmapped');
+  assert.equal(gemini.getMapping(query).status, 'blocked');
+  assert.equal(gemini.getMapping(query).geminiConversationId, query.geminiConversationId);
+  await assert.rejects(gemini.generate('a', latest, options), code('CONTEXT_SYNC_REQUIRED'));
+  assert.equal(seen.turns.length, 2);
+  gemini.requestContextSync(query);
+  assert.equal((await gemini.generate('a', latest, options)).session.mode, 'resynced');
+  assert.equal(seen.turns.length, 3);
+  assert.deepEqual(seen.turns[2].continuation, seen.turns[1].continuation);
 });
 
-test('manual sync without a valid refreshed handle leaves prior progress and drops reusable mapping', async () => {
-  let calls = 0;
-  const gemini = createGemini({ getAccessToken: async () => 'fixture', provider: { async runTurn() {
-    return complete(undefined, { continuationHandle: ++calls === 1 ? sessionHandle() : null });
-  } } });
-  const input = body(), query = { accountId: 'a', conversationId: 'host-one', model: 'gemini-neon', thinking: 2,
-    geminiConversationId: 'private-remote-conversation' };
-  const first = await gemini.generate('a', input, query), before = gemini.getMapping(query);
-  gemini.requestContextSync(query);
-  const result = await gemini.generate('a', followedBy(input, first.response), query);
-  assert.equal(result.session.mode, 'resynced'); assert.equal(result.session.reusable, false);
-  const after = gemini.getMapping(query);
-  assert.equal(after.status, 'unmapped'); assert.equal(after.syncVersion, before.syncVersion);
-  assert.equal(after.lastSyncedAt, before.lastSyncedAt); assert.equal(after.syncedMessageCount, input.contents.length);
+test('validated manual sync without a valid refreshed handle records progress but requires explicit recovery', async () => {
+  for (const invalidHandle of [null, { ...sessionHandle(), conversationId: 'wrong-remote' }]) {
+    let calls = 0;
+    const gemini = createGemini({ getAccessToken: async () => 'fixture', provider: { async runTurn() {
+      return complete(undefined, { continuationHandle: ++calls === 2 ? invalidHandle : sessionHandle() });
+    } } });
+    const input = body(), query = { accountId: 'a', conversationId: 'host-one', model: 'gemini-neon', thinking: 2,
+      geminiConversationId: 'private-remote-conversation' };
+    const first = await gemini.generate('a', input, query), before = gemini.getMapping(query);
+    gemini.requestContextSync(query);
+    const latest = followedBy(input, first.response), result = await gemini.generate('a', latest, query);
+    assert.equal(result.session.mode, 'resynced'); assert.equal(result.session.reusable, false);
+    const after = gemini.getMapping(query);
+    assert.equal(after.status, 'blocked'); assert.equal(after.blockedReason, 'invalid_handle');
+    assert.equal(after.geminiConversationId, query.geminiConversationId);
+    assert.equal(after.syncVersion, before.syncVersion + 1);
+    assert.equal(after.syncedMessageCount, latest.contents.length);
+    const next = followedBy(latest, result.response);
+    await assert.rejects(gemini.generate('a', next, query), code('CONTEXT_SYNC_REQUIRED'));
+    assert.equal(calls, 2);
+    gemini.requestContextSync(query);
+    const recovered = await gemini.generate('a', next, query);
+    assert.equal(recovered.session.mode, 'resynced'); assert.equal(calls, 3);
+    assert.equal(gemini.getMapping(query).status, 'mapped');
+    assert.equal(gemini.getMapping(query).syncVersion, after.syncVersion + 1);
+  }
 });

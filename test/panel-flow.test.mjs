@@ -20,6 +20,7 @@ class Element {
       dataset: {},
       style: {},
       attributes: {},
+      listeners: {},
       children: [],
       className: '',
       classList: { toggle() {} },
@@ -30,10 +31,10 @@ class Element {
   replaceChildren(...elements) { this.children = elements; }
   setAttribute(key, value) { this.attributes[key] = value; }
   removeAttribute(key) { delete this.attributes[key]; if (key === 'href') this.href = ''; }
-  addEventListener() {}
+  addEventListener(type, callback) { this.listeners[type] = callback; }
   showModal() { this.open = true; }
   close() { this.open = false; }
-  focus() {}
+  focus() { this.focused = true; }
 }
 
 function findAll(root, predicate, out = []) {
@@ -273,6 +274,36 @@ test('sync version and confirmed times stay visible while manual context synchro
   assert.equal(lost.get('sync-context').disabled, true);
   assert.match(lost.get('mapping-help').textContent, /最近成功|上次.*进度/);
 });
+test('completed media requests show real progress and remote ID rather than an uninitialized empty card', async () => {
+  const page = await panel({ mapping: { ...mapped(), status: 'unmapped', geminiConversationId: null,
+    lastGeminiConversationId: 'actual-media-session', nonReusableReason: 'media', syncVersion: 1,
+    initializedAt: '2026-12-11T05:49:36.000Z', lastSyncedAt: '2026-12-11T05:49:36.000Z',
+    lastIncrementalAt: null, syncedMessageCount: 218, syncPending: false } });
+  assert.equal(page.get('mapping-id').textContent, 'actual-media-session');
+  assert.equal(page.get('mapping-status').textContent, '已同步（全量）');
+  assert.equal(page.get('mapping-version').textContent, 'v1');
+  assert.match(page.get('mapping-progress').textContent, /218/);
+  assert.notEqual(page.get('mapping-initialized').textContent, '—');
+  assert.notEqual(page.get('mapping-last-sync').textContent, '—');
+  assert.match(page.get('mapping-last-incremental').textContent, /全量/);
+  assert.match(page.get('mapping-help').textContent, /图片/);
+  assert.match(page.get('mapping-help').textContent, /最近成功会话/);
+  assert.equal(page.get('sync-context').disabled, true);
+  assert.equal(page.get('reset-mapping').disabled, true);
+  assert.ok(!page.requests.some(request => /generate|send-message/.test(request.route)));
+});
+
+test('blocked existing mappings offer explicit recovery instead of implying automatic initialization', async () => {
+  const page = await panel({ mapping: { ...mapped(), status: 'blocked', blockedReason: 'request_failed',
+    requiresSync: true, syncVersion: 1, lastSyncedAt: '2026-12-11T05:49:36.000Z' } });
+  assert.equal(page.get('mapping-status').textContent, '需确认同步');
+  assert.equal(page.get('sync-context').disabled, false);
+  assert.equal(page.get('reset-mapping').disabled, false);
+  assert.match(page.get('mapping-help').textContent, /不会自动.*全量/);
+  await page.get('sync-context').onclick();
+  assert.equal(page.requests.filter(request => request.route === '/api/mapping/sync').length, 1);
+});
+
 test('request loading reflects only a real in-flight request and stops on unknown or terminal state', async () => {
   const page = await panel({ request: { status: 'running', startedAt: '2026-12-11T03:00:00Z', model: 'gemini-neon' } });
   assert.equal(page.get('request-spinner').hidden, false);
@@ -283,6 +314,52 @@ test('request loading reflects only a real in-flight request and stops on unknow
   assert.equal(page.get('request-spinner').hidden, true);
   const idle = await panel({ request: { status: 'idle', startedAt: null, model: null } });
   assert.equal(idle.get('request-spinner').hidden, true);
+});
+
+test('request inspector displays exact byte and time measurements and no fake quota percentage', async () => {
+  const page = await panel({ requestLog: [{
+    id: 'synthetic-request', sequence: 1, status: 'succeeded', model: 'gemini-neon', thinking: 1,
+    startedAt: '2026-12-11T06:44:00.000Z', completedAt: '2026-12-11T06:44:02.500Z',
+    totalMs: 2500, firstResponseMs: 800, mode: 'continued', reason: 'matched_history',
+    fullPromptBytes: 1239976, sentPromptBytes: 1433, hostBytes: 1280000, actualWireBytes: 3900,
+    historyMessages: 235, newMessages: 1, historyImages: 1, newImages: 0,
+    uploadedImageBytes: 0, responseBytes: 70, providerAttempts: 1, toolCalls: 0,
+    remoteConversationId: 'remote-test', modelCompleted: true, wireEnded: true, syncVersion: 1,
+  }] });
+  const texts = findAll(page.get('request-log'), () => true).map(node => node.textContent).join('\n');
+  assert.match(texts, /1,433 B/);
+  assert.match(texts, /2,500 ms/);
+  assert.match(texts, /800 ms/);
+  assert.match(texts, /增量/);
+  assert.match(texts, /235/);
+  assert.match(texts, /remote-test/);
+  assert.doesNotMatch(texts, /节省额度|省.*token|100%/i);
+  assert.ok(!page.requests.some(request => /generate|send-message/.test(request.route)));
+});
+test('request inspector presents safe model identity diagnostics with unknown measurements left unknown', async () => {
+  const page = await panel({ requestLog: [{
+    id: 'synthetic-rejected-request', sequence: 1, status: 'failed', model: 'gemini-neon',
+    fallback: 1, downgradeReason: 2, identityFailure: 'mode_mismatch', attributionModel: 'gemini-carbon',
+  }] });
+  const rows = () => new Map(page.get('request-log').children[0].children[1].children
+    .map(row => row.children.map(node => node.textContent)));
+  assert.equal(rows().get('上游回退'), '是');
+  assert.equal(rows().get('降级原因代码'), '2');
+  assert.equal(rows().get('身份校验失败'), '模型模式不符');
+  assert.equal(rows().get('归属模型'), 'Gemini Carbon');
+  page.state.requestLog = [{ id: 'unknown-measurements', sequence: 2, status: 'blocked',
+    identityFailure: '<unsafe-identity>', attributionModel: '<unsafe-model>' }];
+  await [...page.timers.values()].find(timer => timer.delay === 3000).callback();
+  assert.equal(rows().get('上游回退'), '未测得');
+  assert.equal(rows().get('降级原因代码'), '未测得');
+  assert.equal(rows().get('身份校验失败'), '未测得');
+  assert.equal(rows().get('归属模型'), '未测得');
+  page.state.requestLog = [{ id: 'explicit-no-fallback', sequence: 3, status: 'succeeded',
+    fallback: 0, downgradeReason: 0, attributionModel: 'unknown' }];
+  await [...page.timers.values()].find(timer => timer.delay === 3000).callback();
+  assert.equal(rows().get('上游回退'), '否');
+  assert.equal(rows().get('降级原因代码'), '0');
+  assert.equal(rows().get('归属模型'), '未知');
 });
 test('a complete resync reply without a reusable cursor never claims synchronization committed', async () => {
   const page = await panel({ lastReply: { model: 'gemini-neon', at: '2026-12-11T03:00:00Z',
@@ -349,17 +426,38 @@ test('recent response distinguishes continuation and full replay without claimin
     session: { mode: 'continued', reusable: true, fullBytes: 10000, wireBytes: 750 } };
   const continued = await panel({ lastReply: recent });
   assert.match(continued.get('activity').textContent, /会话续接/);
-  assert.match(continued.get('activity').textContent, /提示文本减少 93%/);
+  assert.match(continued.get('activity').textContent, /提示文本减少 92\.5%/);
   assert.doesNotMatch(continued.get('activity').textContent, /节省额度|省.*token/i);
   const full = await panel({ lastReply: { ...recent, session: { ...recent.session, mode: 'full' } } });
   assert.match(full.get('activity').textContent, /完整上下文/);
 });
 
-test('tabs default to configuration, switch cleanly, dirty badge tracks draft edits, and takeover indicator reflects live mode', async () => {
+test('request log is the third independent tab and configuration retains only account configuration and mapping', async () => {
+  const html = await fs.readFile(new URL('../panel/index.html', import.meta.url), 'utf8');
+  assert.deepEqual([...html.matchAll(/<button id="tab-([^"]+)"/g)].map(match => match[1]),
+    ['session', 'accounts', 'logs']);
+  assert.deepEqual([...html.matchAll(/<div id="panel-([^"]+)"/g)].map(match => match[1]),
+    ['session', 'accounts', 'logs']);
+  const session = html.slice(html.indexOf('<div id="panel-session"'), html.indexOf('<div id="panel-accounts"'));
+  assert.equal([...session.matchAll(/<section\b/g)].length, 2);
+  assert.match(session, /configuration-card/);
+  assert.match(session, /mapping-card/);
+  assert.doesNotMatch(session, /id="request-card"/);
+  const logs = html.slice(html.indexOf('<div id="panel-logs"'), html.indexOf('<footer'));
+  assert.match(logs, /role="tabpanel" aria-labelledby="tab-logs" hidden/);
+  assert.match(logs, /id="request-card"/);
+  assert.match(logs, /id="activity-title">请求日志<\/h2>/);
+  assert.match(logs, /id="request-log"/);
+});
+
+test('three tabs default to configuration, switch cleanly, dirty badge tracks draft edits, and takeover indicator reflects live mode', async () => {
   const page = await panel();
   assert.equal(page.get('panel-accounts').hidden, true);
   assert.equal(page.get('panel-session').hidden, false);
+  assert.equal(page.get('panel-logs').hidden, true);
   assert.equal(page.get('tab-session').attributes['aria-selected'], 'true');
+  assert.equal(page.get('tab-logs').attributes['aria-selected'], 'false');
+  assert.equal(page.get('tab-logs').attributes.tabindex, '-1');
   assert.equal(page.get('dirty-badge').hidden, true);
   assert.equal(page.get('takeover-indicator').hidden, false);
   assert.match(page.get('takeover-text').textContent, /Gemini 接管会话中/);
@@ -372,7 +470,19 @@ test('tabs default to configuration, switch cleanly, dirty badge tracks draft ed
   page.get('tab-accounts').onclick();
   assert.equal(page.get('panel-session').hidden, true);
   assert.equal(page.get('panel-accounts').hidden, false);
+  assert.equal(page.get('panel-logs').hidden, true);
   assert.equal(page.get('tab-accounts').attributes['aria-selected'], 'true');
+
+  const callsBeforeLogs = page.requests.length;
+  page.get('tab-logs').onclick();
+  assert.equal(page.get('panel-session').hidden, true);
+  assert.equal(page.get('panel-accounts').hidden, true);
+  assert.equal(page.get('panel-logs').hidden, false);
+  assert.equal(page.get('tab-logs').attributes['aria-selected'], 'true');
+  assert.equal(page.get('tab-logs').attributes.tabindex, '0');
+  assert.equal(page.get('tab-accounts').attributes['aria-selected'], 'false');
+  assert.equal(page.get('tab-accounts').attributes.tabindex, '-1');
+  assert.equal(page.requests.length, callsBeforeLogs);
 
   page.get('tab-session').onclick();
   page.get('model').value = 'gemini-hydrogen';
@@ -385,6 +495,23 @@ test('tabs default to configuration, switch cleanly, dirty badge tracks draft ed
   assert.equal(page.get('dirty-badge').hidden, true);
   assert.equal(page.get('apply-selection').disabled, true);
   assert.ok(page.requests.some(r => r.route === '/api/select' && r.body.model === 'gemini-hydrogen'));
+});
+
+test('arrow keys navigate between configuration, accounts and request logs with focus following selection', async () => {
+  const page = await panel();
+  for (const [from, key, to] of [
+    ['session', 'ArrowRight', 'accounts'],
+    ['accounts', 'ArrowRight', 'logs'],
+    ['logs', 'ArrowLeft', 'accounts'],
+    ['accounts', 'ArrowLeft', 'session'],
+  ]) {
+    let prevented = false;
+    page.get(`tab-${from}`).listeners.keydown({ key, preventDefault() { prevented = true; } });
+    assert.equal(page.get(`tab-${to}`).attributes['aria-selected'], 'true');
+    assert.equal(page.get(`panel-${to}`).hidden, false);
+    assert.equal(page.get(`tab-${to}`).focused, true);
+    assert.equal(prevented, true);
+  }
 });
 
 test('enabling toggle without saved config enters pending state and saves+enables on single submit', async () => {

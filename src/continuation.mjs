@@ -31,158 +31,265 @@ function deltaSafe(messages, toolCalls) {
     });
   });
 }
-const media = value => value && typeof value === 'object' && (Object.hasOwn(value, 'inlineData')
-  || Object.hasOwn(value, 'fileData') || Object.values(value).some(media));
+const media = value => value && typeof value === 'object' && (Object.hasOwn(value, 'fileData')
+  || Object.hasOwn(value, 'inlineData') && !/^[a-f0-9]{64}$/.test(value.inlineData?.sha256 ?? '')
+  || Object.values(value).some(media));
 const validHandle = handle => typeof handle?.conversationId === 'string' && handle.conversationId.length > 0
   && handle.conversationId.length <= MAX_CONVERSATION_ID_LENGTH && Buffer.isBuffer(handle.bytes)
   && handle.bytes.length > 0 && handle.bytes.length <= MAX_CONTINUATION_BYTES;
-const busy = () => { throw Object.assign(new Error('CONTINUATION_BUSY'), { code: 'CONTINUATION_BUSY', status: 409 }); };
+const fail = code => { throw Object.assign(new Error(code), { code, status: 409 }); };
 const emptyProgress = () => ({ syncVersion: 0, initializedAt: null, lastSyncedAt: null,
   lastIncrementalAt: null, syncedMessageCount: 0 });
-const mappingFailure = code => { throw Object.assign(new Error(code), { code, status: 409 }); };
+const REASONS = new Set(['history_changed', 'request_failed', 'invalid_handle', 'unsupported_media', 'interrupted', 'invalid_assistant']);
+const DIGEST = /^[a-f0-9]{64}$/;
+const MAX_FIELDS = 128, MAX_TOOL_CALLS = 256, MAX_RECORD_BYTES = 96 * 1024;
+const safeString = (value, max = 256) => typeof value === 'string' && value.length > 0 && value.length <= max;
+const scopeKey = ({ accountId, conversationId }) => {
+  if (!safeString(accountId) || !safeString(conversationId)) throw new TypeError('Invalid continuation scope');
+  return hash([accountId, conversationId]);
+};
+const plain = value => value !== null && typeof value === 'object'
+  && [Object.prototype, null].includes(Object.getPrototypeOf(value));
+const dataProperties = value => Reflect.ownKeys(value).every(key => typeof key === 'string'
+  && Object.hasOwn(Object.getOwnPropertyDescriptor(value, key), 'value')
+  && (Object.getOwnPropertyDescriptor(value, key).enumerable || Array.isArray(value) && key === 'length'));
+const exactKeys = (value, keys) => plain(value) && dataProperties(value) && Object.keys(value).length === keys.length
+  && keys.every(key => Object.hasOwn(value, key))
+  && Reflect.ownKeys(value).length === keys.length;
+const denseArray = (value, limit) => Array.isArray(value) && value.length <= limit && Object.getPrototypeOf(value) === Array.prototype
+  && dataProperties(value) && Reflect.ownKeys(value).length === value.length + 1
+  && Array.from({ length: value.length }, (_, index) => Object.hasOwn(value, index)).every(Boolean);
+const count = value => Number.isSafeInteger(value) && value >= 0;
+const timestamp = value => value === null || typeof value === 'string' && value.length === 24
+  && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
+function fields(context) {
+  const keys = Object.keys(context);
+  if (keys.length > MAX_FIELDS || keys.some(key => !safeString(key, 128))) fail('CONTEXT_CHECKPOINT_LIMIT');
+  const hashes = Object.fromEntries(keys.map(key => [key, hash(context[key])]));
+  if (JSON.stringify(hashes).length > 32 * 1024) fail('CONTEXT_CHECKPOINT_LIMIT');
+  return hashes;
+}
+function offeredCalls(assistant) {
+  const calls = assistant.parts.filter(part => part.functionCall).map(part => ({ id: part.functionCall.id, name: part.functionCall.name }));
+  if (calls.length > MAX_TOOL_CALLS || calls.some(call => !safeString(call.id) || !safeString(call.name))
+    || new Set(calls.map(call => call.id)).size !== calls.length || JSON.stringify(calls).length > 32 * 1024) return null;
+  return calls;
+}
+const recordKeys = ['accountId', 'conversationId', 'model', 'thinking', 'status', 'blockedReason',
+  'syncPending', 'contextFieldHashes', 'prefixLength', 'prefixHashes', 'toolCalls', 'turns',
+  'createdAt', 'lastUsedAt', 'handle', 'progress'];
+function validateRecord(record) {
+  if (!exactKeys(record, recordKeys) || !safeString(record.accountId) || !safeString(record.conversationId)
+    || !(record.model === null || safeString(record.model)) || !(record.thinking === null || count(record.thinking))
+    || !['mapped', 'blocked'].includes(record.status) || !(record.blockedReason === null || REASONS.has(record.blockedReason))
+    || (record.status === 'mapped' ? record.blockedReason !== null : record.blockedReason === null)
+    || typeof record.syncPending !== 'boolean' || !plain(record.contextFieldHashes) || !dataProperties(record.contextFieldHashes)
+    || Object.keys(record.contextFieldHashes).length > MAX_FIELDS
+    || Object.entries(record.contextFieldHashes).some(([key, value]) => !safeString(key, 128) || typeof value !== 'string' || !DIGEST.test(value))
+    || JSON.stringify(record.contextFieldHashes).length > 32 * 1024
+    || !count(record.prefixLength) || !denseArray(record.prefixHashes, 2)
+    || record.prefixHashes.some(value => typeof value !== 'string' || !DIGEST.test(value))
+    || !denseArray(record.toolCalls, MAX_TOOL_CALLS)
+    || record.toolCalls.some(call => !exactKeys(call, ['id', 'name']) || !safeString(call.id) || !safeString(call.name))
+    || new Set(record.toolCalls.map(call => call.id)).size !== record.toolCalls.length
+    || JSON.stringify(record.toolCalls).length > 32 * 1024
+    || !count(record.turns) || !count(record.createdAt) || !count(record.lastUsedAt)
+    || !exactKeys(record.progress, Object.keys(emptyProgress()))
+    || !count(record.progress.syncVersion) || !count(record.progress.syncedMessageCount)
+    || !timestamp(record.progress.initializedAt) || !timestamp(record.progress.lastSyncedAt) || !timestamp(record.progress.lastIncrementalAt)) return false;
+  if (record.handle !== null) {
+    if (!exactKeys(record.handle, ['conversationId', 'bytes']) || !safeString(record.handle.conversationId, MAX_CONVERSATION_ID_LENGTH)
+      || typeof record.handle.bytes !== 'string' || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(record.handle.bytes)
+      || record.handle.bytes.length > Math.ceil(MAX_CONTINUATION_BYTES / 3) * 4) return false;
+    const bytes = Buffer.from(record.handle.bytes, 'base64');
+    if (!bytes.length || bytes.length > MAX_CONTINUATION_BYTES || bytes.toString('base64') !== record.handle.bytes) return false;
+  }
+  return !(record.status === 'mapped' && (!record.handle || !record.prefixLength || !record.prefixHashes.length
+      || !record.turns || !record.progress.syncVersion || record.progress.initializedAt === null
+      || record.progress.lastSyncedAt === null || record.prefixLength !== record.progress.syncedMessageCount + 1))
+    && JSON.stringify(record).length <= MAX_RECORD_BYTES;
+}
 
-/** RAM-only single-head cursors. No prompt, history or token is persisted to disk. */
+/** A known account+host conversation never becomes first-use through time, errors or restart. */
 export class ContinuationStore {
   #entries = new Map();
   #pending = new Map();
   #progress = new Map();
-  constructor({ now = Date.now, maxEntries = 64, idleTtlMs = 20 * 60_000,
-    maxAgeMs = 60 * 60_000, maxTurns = 64 } = {}) {
-    for (const value of [maxEntries, idleTtlMs, maxAgeMs, maxTurns]) {
-      if (!Number.isSafeInteger(value) || value < 1) throw new TypeError('Invalid continuation limit');
+  constructor({ now = Date.now, maxEntries = 256, snapshot } = {}) {
+    if (typeof now !== 'function' || !Number.isSafeInteger(maxEntries) || maxEntries < 1 || maxEntries > 256) {
+      throw new TypeError('Invalid continuation limit');
     }
     this.now = now;
     this.maxEntries = maxEntries;
-    this.idleTtlMs = idleTtlMs;
-    this.maxAgeMs = maxAgeMs;
-    this.maxTurns = maxTurns;
+    if (snapshot !== undefined) {
+      try {
+        if (!exactKeys(snapshot, ['version', 'records']) || snapshot.version !== 2 || !denseArray(snapshot.records, maxEntries)) throw new Error();
+        for (const record of snapshot.records) {
+          if (!validateRecord(record)) throw new Error();
+          const key = scopeKey(record);
+          if (this.#entries.has(key)) throw new Error();
+          const entry = copy(record);
+          if (entry.handle) entry.handle.bytes = Buffer.from(entry.handle.bytes, 'base64');
+          this.#entries.set(key, entry);
+          this.#progress.set(key, { ...entry.progress, accountId: entry.accountId, conversationId: entry.conversationId });
+        }
+      } catch { fail('CONTINUATION_STORAGE_INVALID'); }
+    }
   }
-  #expired(cursor, now = this.now()) {
-    return now - cursor.lastUsedAt >= this.idleTtlMs || now - cursor.createdAt >= this.maxAgeMs
-      || cursor.turns >= this.maxTurns;
+  #block(entry, reason) {
+    entry.status = 'blocked'; entry.blockedReason = reason; entry.syncPending = false;
   }
-  markPending({ accountId, conversationId, model, thinking, geminiConversationId }) {
-    const key = hash([accountId, conversationId, model, thinking]);
-    if (this.#pending.has(key)) busy();
-    const cursor = this.#entries.get(key);
-    if (!cursor || this.#expired(cursor)) mappingFailure('MAPPING_NOT_FOUND');
-    if (cursor.handle.conversationId !== geminiConversationId) mappingFailure('MAPPING_CHANGED');
-    cursor.syncPending = true;
-    return this.getMapping({ accountId, conversationId, model, thinking });
+  markPending({ accountId, conversationId, geminiConversationId }) {
+    const key = scopeKey({ accountId, conversationId });
+    if (this.#pending.has(key)) fail('CONTINUATION_BUSY');
+    const entry = this.#entries.get(key);
+    if (!entry) fail('MAPPING_NOT_FOUND');
+    if ((entry.handle?.conversationId ?? null) !== geminiConversationId) fail('MAPPING_CHANGED');
+    entry.syncPending = true;
+    return this.getMapping({ accountId, conversationId });
   }
   begin({ accountId, conversationId, model, thinking, hostContext }) {
-    const key = hash([accountId, conversationId, model, thinking]);
-    if (this.#pending.has(key)) busy();
+    const key = scopeKey({ accountId, conversationId });
+    if (this.#pending.has(key)) fail('CONTINUATION_BUSY');
+    if (!plain(hostContext) || !Array.isArray(hostContext.contents)) throw new TypeError('Invalid continuation context');
     const now = this.now(), prior = this.#entries.get(key);
-    this.#entries.delete(key); // A cursor is consumed once; errors cannot reuse a possibly advanced head.
     const { contents, ...context } = hostContext;
-    const comparable = copy(context);
-    // Observed per-request bookkeeping is forwarded in each delta, never silently omitted.
-    if (comparable.labels) {
-      for (const key of ['last_execution_id', 'request_id', 'last_step_index']) delete comparable.labels[key];
-    }
-    const contextHash = hash(comparable), unsupportedMedia = media(hostContext);
-    const historyMatches = prior && contents.length > prior.prefixLength
+    const contextFieldHashes = fields(context), unsupportedMedia = media(hostContext);
+    const manual = prior?.syncPending === true;
+    const prefixMatches = prior && contents.length >= prior.prefixLength
       && prior.prefixHashes.includes(hash(contents.slice(0, prior.prefixLength)))
       && deltaSafe(contents.slice(prior.prefixLength), prior.toolCalls);
-    const resync = prior?.syncPending === true && !this.#expired(prior, now) && !unsupportedMedia && historyMatches;
-    let reason = !prior ? 'first_request'
-      : this.#expired(prior, now) ? 'expired'
-      : resync ? 'manual_sync'
-      : prior.syncPending && !historyMatches ? 'history_changed'
-      : prior.contextHash !== contextHash ? 'context_changed'
-      : !historyMatches ? 'history_changed'
-      : null;
-    if (unsupportedMedia) reason = 'media';
-    const ticket = {
-      mode: resync ? 'resynced' : reason ? 'full' : 'continued', reason: reason ?? 'matched_history',
-      ...(reason && !resync ? {} : {
-        continuation: { expectedConvId: prior.handle.conversationId, bytes: Buffer.from(prior.handle.bytes) },
-        ...(!resync ? { deltaContext: { context: context.labels ? { labels: copy(context.labels) } : {},
-          contents: copy(contents.slice(prior.prefixLength)) } } : {}),
-      }),
-    };
-    if (unsupportedMedia) return ticket;
-    // Pending calls are never evicted to make room for another request.
-    while (this.#entries.size + this.#pending.size >= this.maxEntries && this.#entries.size) {
-      this.#entries.delete(this.#entries.keys().next().value);
+    if (prior && !manual) {
+      if (prior.status === 'blocked') fail(prior.blockedReason === 'unsupported_media' ? 'UNSUPPORTED_MEDIA_CONTINUATION' : 'CONTEXT_SYNC_REQUIRED');
+      if (unsupportedMedia) {
+        this.#block(prior, 'unsupported_media'); fail('UNSUPPORTED_MEDIA_CONTINUATION');
+      }
+      const historyMatches = contents.length > prior.prefixLength && prefixMatches;
+      if (!historyMatches) { this.#block(prior, 'history_changed'); fail('CONTEXT_SYNC_REQUIRED'); }
     }
-    if (this.#pending.size >= this.maxEntries) busy();
-    this.#pending.set(key, {
-      ticket, accountId, conversationId, model, thinking, contextHash, contents: copy(contents),
-      prior: reason && !resync ? null : prior,
-      createdAt: ticket.mode === 'full' ? now : prior.createdAt,
-      turns: ticket.mode === 'full' ? 1 : prior.turns + 1,
-    });
+    if (!prior && this.#entries.size >= this.maxEntries) fail('CONTINUATION_CAPACITY');
+    const reusable = prior && validHandle(prior.handle) && !unsupportedMedia;
+    const mode = manual ? reusable ? 'resynced' : 'full' : prior ? 'continued' : 'full';
+    const ticket = { mode, reason: manual ? 'manual_sync' : prior ? 'matched_history' : 'first_request' };
+    if (mode !== 'full') ticket.continuation = { expectedConvId: prior.handle.conversationId, bytes: Buffer.from(prior.handle.bytes) };
+    if (mode === 'resynced') ticket.attachmentContents = copy(prefixMatches ? contents.slice(prior.prefixLength) : contents);
+    if (mode === 'continued') {
+      ticket.deltaContext = {
+        context: Object.fromEntries(Object.keys(context).filter(field => field === 'labels'
+          || prior.contextFieldHashes[field] !== contextFieldHashes[field]).map(field => [field, copy(context[field])])),
+        removedContextFields: Object.keys(prior.contextFieldHashes).filter(field => !Object.hasOwn(contextFieldHashes, field)),
+        contents: copy(contents.slice(prior.prefixLength)),
+      };
+    }
+    const entry = prior ?? {
+      accountId, conversationId, model: null, thinking: null, status: 'blocked', blockedReason: 'interrupted',
+      syncPending: false, contextFieldHashes: {}, prefixLength: 0, prefixHashes: [], toolCalls: [], turns: 0,
+      createdAt: now, lastUsedAt: now, handle: null, progress: this.#safeProgress(key),
+    };
+    entry.model = model ?? entry.model; entry.thinking = thinking ?? entry.thinking;
+    entry.syncPending = false;
+    this.#entries.set(key, entry);
+    this.#pending.set(key, { ticket, entry, contents: copy(contents), contextFieldHashes, media: unsupportedMedia });
     return ticket;
   }
-  commit(ticket, { handle, assistant }) {
-    const found = [...this.#pending.entries()].find(([, entry]) => entry.ticket === ticket);
-    if (!found) return false;
-    const [key, pending] = found;
-    this.#pending.delete(key);
-    if (!validHandle(handle) || assistant?.role !== 'model' || !Array.isArray(assistant.parts)
-      || ticket.continuation && handle.conversationId !== ticket.continuation.expectedConvId) return false;
-    const now = this.now(), at = new Date(now).toISOString(), previous = this.#progress.get(key) ?? emptyProgress();
-    this.#progress.delete(key);
-    while (this.#progress.size >= this.maxEntries) {
-      // Live leases own their progress. Evict retired references first.
-      const retired = [...this.#progress.keys()].find(key => !this.#entries.has(key) && !this.#pending.has(key));
-      this.#progress.delete(retired ?? this.#progress.keys().next().value);
+  #safeProgress(key) {
+    const progress = this.#progress.get(key);
+    return progress ? Object.fromEntries(Object.keys(emptyProgress()).map(field => [field, progress[field]])) : emptyProgress();
+  }
+  #rememberProgress(key, entry) {
+    this.#progress.set(key, { ...entry.progress, accountId: entry.accountId, conversationId: entry.conversationId });
+    while (this.#progress.size > this.maxEntries) {
+      const retired = [...this.#progress.keys()].find(item => !this.#entries.has(item));
+      if (retired === undefined) break;
+      this.#progress.delete(retired);
     }
-    this.#progress.set(key, {
-      accountId: pending.accountId, conversationId: pending.conversationId,
-      model: pending.model, thinking: pending.thinking,
+  }
+  commit(ticket, { handle, assistant }) {
+    const found = [...this.#pending.entries()].find(([, pending]) => pending.ticket === ticket);
+    if (!found) return false;
+    const [key, pending] = found, { entry } = pending;
+    this.#pending.delete(key);
+    if (assistant?.role !== 'model' || !Array.isArray(assistant.parts) || !assistant.parts.length
+      || assistant.parts.some(part => !plain(part))) {
+      this.#block(entry, 'invalid_assistant'); return false;
+    }
+    let calls, prefixHashes;
+    try {
+      calls = offeredCalls(assistant);
+      prefixHashes = [...new Set([hash([...pending.contents, assistant]), hash([...pending.contents, hostAnnotated(assistant)])])];
+    } catch { this.#block(entry, 'invalid_assistant'); return false; }
+    if (!calls) { this.#block(entry, 'invalid_assistant'); return false; }
+    const now = this.now(), at = new Date(now).toISOString(), previous = entry.progress;
+    entry.progress = {
       syncVersion: ticket.mode === 'continued' ? previous.syncVersion : Math.min(Number.MAX_SAFE_INTEGER, previous.syncVersion + 1),
       initializedAt: ticket.mode === 'continued' ? previous.initializedAt : at,
-      lastSyncedAt: at,
-      lastIncrementalAt: ticket.mode === 'continued' ? at : null,
+      lastSyncedAt: at, lastIncrementalAt: ticket.mode === 'continued' ? at : null,
       syncedMessageCount: pending.contents.length,
-    });
-    this.#entries.set(key, {
-      accountId: pending.accountId, conversationId: pending.conversationId,
-      model: pending.model, thinking: pending.thinking,
-      contextHash: pending.contextHash, prefixLength: pending.contents.length + 1,
-      prefixHashes: [...new Set([hash([...pending.contents, assistant]),
-        hash([...pending.contents, hostAnnotated(assistant)])])],
-      toolCalls: assistant.parts.filter(part => part.functionCall)
-        .map(part => ({ id: part.functionCall.id, name: part.functionCall.name })),
-      turns: pending.turns,
-      createdAt: pending.createdAt, lastUsedAt: now, syncPending: false,
-      handle: { conversationId: handle.conversationId, bytes: Buffer.from(handle.bytes) },
-    });
+    };
+    this.#rememberProgress(key, entry);
+    const handleOK = validHandle(handle) && (!ticket.continuation || handle.conversationId === ticket.continuation.expectedConvId);
+    if (handleOK) entry.handle = { conversationId: handle.conversationId, bytes: Buffer.from(handle.bytes) };
+    entry.turns = Math.min(Number.MAX_SAFE_INTEGER, entry.turns + 1); entry.lastUsedAt = now;
+    if (pending.media || !handleOK) {
+      this.#block(entry, pending.media ? 'unsupported_media' : 'invalid_handle'); return false;
+    }
+    entry.contextFieldHashes = pending.contextFieldHashes;
+    entry.prefixLength = pending.contents.length + 1;
+    entry.prefixHashes = prefixHashes;
+    entry.toolCalls = calls; entry.status = 'mapped'; entry.blockedReason = null; entry.syncPending = false;
     return true;
   }
   abort(ticket) {
-    for (const [key, entry] of this.#pending) if (entry.ticket === ticket) this.#pending.delete(key);
+    for (const [key, pending] of this.#pending) if (pending.ticket === ticket) {
+      this.#pending.delete(key); this.#block(pending.entry, 'request_failed');
+    }
   }
   getMapping({ accountId, conversationId, model, thinking }) {
-    const key = hash([accountId, conversationId, model, thinking]);
-    const pending = this.#pending.get(key), entry = this.#entries.get(key);
-    const progress = this.#progress.get(key) ?? emptyProgress();
-    const empty = { accountId, conversationId, model, thinking,
-      status: 'unmapped', geminiConversationId: null, turns: 0, expiresAt: null,
-      syncVersion: progress.syncVersion, initializedAt: progress.initializedAt,
-      lastSyncedAt: progress.lastSyncedAt, lastIncrementalAt: progress.lastIncrementalAt,
-      syncedMessageCount: progress.syncedMessageCount, syncPending: false };
-    const cursor = pending ? pending.prior : entry;
-    const expiresAt = cursor ? Math.min(cursor.lastUsedAt + this.idleTtlMs, cursor.createdAt + this.maxAgeMs) : null;
-    if (!pending && (!cursor || this.now() >= expiresAt || cursor.turns >= this.maxTurns)) return empty;
-    return { ...empty, status: pending ? 'busy' : 'mapped',
-      geminiConversationId: cursor?.handle.conversationId ?? null, turns: cursor?.turns ?? 0,
-      syncPending: cursor?.syncPending === true,
-      expiresAt: expiresAt === null ? null : new Date(expiresAt).toISOString() };
+    const key = scopeKey({ accountId, conversationId }), entry = this.#entries.get(key);
+    const status = this.#pending.has(key) ? 'busy' : entry?.status ?? 'unmapped';
+    return { accountId, conversationId, model: model ?? entry?.model, thinking: thinking ?? entry?.thinking,
+      status, geminiConversationId: entry?.handle?.conversationId ?? null,
+      turns: entry?.turns ?? 0, expiresAt: null,
+      ...(entry?.progress ?? this.#safeProgress(key)), syncPending: entry?.syncPending === true,
+      blockedReason: status === 'blocked' ? entry.blockedReason : null, requiresSync: status === 'blocked',
+      ...(entry?.blockedReason === 'unsupported_media' ? { nonReusableReason: 'media', lastGeminiConversationId: entry.handle?.conversationId ?? null } : {}),
+    };
   }
-  revokePending() { this.#pending.clear(); }
-  invalidate({ accountId, conversationId, model, thinking } = {}, { forgetProgress = false } = {}) {
-    for (const collection of [this.#entries, this.#pending, ...(forgetProgress ? [this.#progress] : [])]) {
-      for (const [key, entry] of collection) {
-        if ((accountId === undefined || entry.accountId === accountId)
-          && (conversationId === undefined || entry.conversationId === conversationId)
-          && (model === undefined || entry.model === model)
-          && (thinking === undefined || entry.thinking === thinking)) collection.delete(key);
+  revokePending() { for (const pending of [...this.#pending.values()]) this.abort(pending.ticket); }
+  allowRetry({ accountId, conversationId } = {}) {
+    for (const [key, entry] of this.#entries) {
+      if ((accountId !== undefined && entry.accountId !== accountId)
+        || (conversationId !== undefined && entry.conversationId !== conversationId)) continue;
+      if (this.#pending.has(key)) fail('CONTINUATION_BUSY');
+      if (entry.status === 'blocked' && entry.blockedReason === 'request_failed'
+        && validHandle(entry.handle) && entry.prefixLength > 0 && entry.prefixHashes.length > 0) {
+        // The failed response was never accepted or executed by the host. An
+        // explicit retry starts again from the last verified parent, not its draft.
+        entry.status = 'mapped'; entry.blockedReason = null;
       }
     }
+  }
+  block({ accountId, conversationId } = {}, reason = 'request_failed') {
+    if (!REASONS.has(reason)) throw new TypeError('Invalid continuation reason');
+    for (const [key, entry] of this.#entries) if ((accountId === undefined || entry.accountId === accountId)
+      && (conversationId === undefined || entry.conversationId === conversationId)) {
+      this.#pending.delete(key); this.#block(entry, reason);
+    }
+  }
+  invalidate({ accountId, conversationId } = {}, { forgetProgress = false } = {}) {
+    for (const collection of [this.#entries, ...(forgetProgress ? [this.#progress] : [])]) {
+      for (const [key, entry] of collection) if ((accountId === undefined || entry.accountId === accountId)
+        && (conversationId === undefined || entry.conversationId === conversationId)) {
+        collection.delete(key); this.#pending.delete(key);
+      }
+    }
+  }
+  exportState() {
+    return { version: 2, records: [...this.#entries.entries()].map(([key, entry]) => ({
+      ...copy({ ...entry, handle: null }),
+      ...(this.#pending.has(key) ? { status: 'blocked', blockedReason: 'interrupted', syncPending: false } : {}),
+      handle: entry.handle ? { conversationId: entry.handle.conversationId, bytes: entry.handle.bytes.toString('base64') } : null,
+    })) };
   }
   clear() { this.#entries.clear(); this.#pending.clear(); this.#progress.clear(); }
 }

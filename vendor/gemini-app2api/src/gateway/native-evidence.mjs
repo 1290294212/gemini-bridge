@@ -117,6 +117,10 @@ export function safeNativeEvidence(value) {
     observedThinking: bounded(value.observedThinking, 0, 4),
     ...(fallback !== null ? { fallback } : {}),
     ...(downgradeReason !== null ? { downgradeReason } : {}),
+    ...(['mode_mismatch', 'attribution_mismatch', 'fallback', 'provider_reason', 'missing_identity'].includes(value.identityFailure)
+      ? { identityFailure: value.identityFailure } : {}),
+    ...(['gemini-neon', 'gemini-carbon', 'gemini-hydrogen', 'gemini-flash-lite', 'unknown'].includes(value.attributionModel)
+      ? { attributionModel: value.attributionModel } : {}),
     ...(['frame_count', 'wire_bytes'].includes(value.nativeResponseLimitReason) ? { nativeResponseLimitReason: value.nativeResponseLimitReason } : {}),
     ...(value.outputFailureReason === 'generic_error_offer' ? { outputFailureReason: value.outputFailureReason } : {}),
     ...(value.outputFailureSource === 'exact_text_signature' ? { outputFailureSource: value.outputFailureSource } : {}),
