@@ -588,7 +588,7 @@ test('preserves complete host system, raw history, metadata, and every normalize
   assert.equal(prepared.tools[0].function.parameters.properties.Steps.items.required[1], 'done');
   assert.equal(prepared.tools[0].function.parameters.properties.TaskName.minLength, 1);
   assert.ok(request.messages[0].content.includes(JSON.stringify(input)));
-  assert.ok(request.messages[0].content.includes(JSON.stringify(prepared.tools)));
+  assert.ok(request.messages[0].content.includes('functionDeclarations in HOST_CONTEXT.tools'));
   assert.match(request.messages[0].content, /one complete JSON/);
 });
 
@@ -985,7 +985,10 @@ test('actual pinned provider sends only one image-free user delta with the expec
   const input = body(), options = { conversationId: 'host-one' };
   const first = await gemini.generate('a', input, options);
   assert.equal(first.session.reusable, true);
-  assert.equal(first.session.fullBytes, Buffer.byteLength(seen.turns[0].messages[0].content));
+  const { normalizeChatRequest, CANONICAL_BUILT } = await import('../vendor/gemini-app2api/src/openai-contract.mjs');
+  const original = normalizeChatRequest({ model: 'gemini-neon', thinking_level: 2, messages: prepareRequest(input).messages });
+  assert.equal(first.session.fullBytes, Buffer.byteLength(original[CANONICAL_BUILT].messages[0].content));
+  assert.ok(first.session.wireBytes < first.session.fullBytes);
   assert.equal(first.session.wireBytes, Buffer.byteLength(seen.turns[0].messages[0].content));
   const second = await gemini.generate('a', followedBy(input, first.response), options);
   assert.equal(second.session.mode, 'continued');
@@ -1355,17 +1358,24 @@ test('actual native queued catch-up rejects a different remote ID before committ
   assert.throws(() => gemini.requestContextCatchUp(query), code('CONTEXT_SYNC_REQUIRED'));
 });
 
-test('validated queued catch-up without a valid refreshed handle records progress and stops', async () => {
-  for (const invalidHandle of [null, { ...sessionHandle(), conversationId: 'wrong-remote' }]) {
+test('catch-up advances only after remote verification, even when no reusable handle is returned', async () => {
+  for (const [invalidHandle, verified] of [[null, true], [null, false], [{ ...sessionHandle(), conversationId: 'wrong-remote' }, true]]) {
     let calls = 0;
     const gemini = createGemini({ stageContext: false, getAccessToken: async () => 'fixture', provider: { async runTurn() {
-      return complete(undefined, { continuationHandle: ++calls === 2 ? invalidHandle : sessionHandle() });
+      return complete(undefined, { continued: verified, continuationHandle: ++calls === 2 ? invalidHandle : sessionHandle() });
     } } });
     const input = body(), query = { accountId: 'a', conversationId: 'host-one', model: 'gemini-neon', thinking: 2,
       geminiConversationId: 'private-remote-conversation' };
     const first = await gemini.generate('a', input, query), before = gemini.getMapping(query);
     gemini.requestContextCatchUp(query);
-    const latest = followedBy(input, first.response), result = await gemini.generate('a', latest, query);
+    const latest = followedBy(input, first.response);
+    if (invalidHandle || !verified) {
+      await assert.rejects(gemini.generate('a', latest, query), code('CONTINUATION_STALE_HANDLE'));
+      assert.equal(gemini.getMapping(query).syncedMessageCount, before.syncedMessageCount);
+      assert.equal(calls, 2);
+      continue;
+    }
+    const result = await gemini.generate('a', latest, query);
     assert.equal(result.session.mode, 'continued'); assert.equal(result.session.reusable, false);
     const after = gemini.getMapping(query);
     assert.equal(after.status, 'blocked'); assert.equal(after.blockedReason, 'invalid_handle');
@@ -1376,5 +1386,133 @@ test('validated queued catch-up without a valid refreshed handle records progres
     await assert.rejects(gemini.generate('a', next, query), code('CONTEXT_SYNC_REQUIRED'));
     assert.equal(calls, 2);
     assert.throws(() => gemini.requestContextCatchUp(query), code('CONTEXT_SYNC_REQUIRED'));
+  }
+});
+
+test('ordinary full and receipt snapshot share one lossless catalog and preserve the native history and policy', async t => {
+  const input = body();
+  input.toolConfig = { functionCallingConfig: { mode: 'AUTO', allowedFunctionNames: ['manage_task'] } };
+  input.contents.at(-1).parts[0].text = '继续';
+  input.contents[2].parts[0].functionResponse.response.result = '写入完成；验收失败 E17；下一步检查配置';
+  const snapshots = [];
+  for (const stageContext of [false, true]) {
+    let calls = 0;
+    const gemini = createGemini({ stageContext, getAccessToken: async () => 'fixture', provider: {
+      async runTurn(account, request) {
+        calls++;
+        const text = request.messages[0].content;
+        const receipt = /CONTEXT_RECEIPT=([a-f0-9]{32})/.exec(text)?.[1];
+        if (calls === 1) {
+          const snapshot = text.split('HOST_CONTEXT:\n')[1].split('\n\nCONTEXT_RECEIPT=')[0];
+          snapshots.push(snapshot);
+          assert.deepEqual(JSON.parse(snapshot.split('\n\nAVAILABLE_TOOLS:\n')[0]), input);
+          assert.equal(snapshot.split('Host tool manage_task').length - 1, 1);
+          assert.match(snapshot, /HOST_CONTEXT\.tools/);
+        }
+        return complete({ role: 'assistant', content: '写入已完成，验收停在 E17，下一步检查配置。' },
+          { ...(receipt ? { content: receipt } : {}), continuationHandle: sessionHandle() });
+      },
+    } });
+    const result = await gemini.generate('a', input, { conversationId: 'catalog' });
+    assert.equal(calls, stageContext ? 2 : 1);
+    if (!stageContext) t.diagnostic(`full prompt: ${result.session.fullBytes} -> ${result.session.wireBytes} bytes`);
+  }
+  assert.equal(snapshots[0], snapshots[1]);
+});
+
+test('mixed catalogs retain ambiguous declarations in both representations, and duplicate names fail before sending', async () => {
+  for (const extra of [{ behavior: 'NON_BLOCKING' }, { parametersJsonSchema: { type: 'object', properties: {} } },
+    { parametersJsonSchema: { type: 'OBJECT', properties: {} }, parameters: undefined },
+    { parameters: { type: 'object', properties: {}, $comment: 'private annotation' } }]) {
+    const input = body();
+    Object.assign(input.tools[0].functionDeclarations[0], extra);
+    const prepared = prepareRequest(input);
+    const { gemini, seen } = fake();
+    await gemini.generate('a', input);
+    const text = seen[0][1].messages[0].content;
+    assert.ok(text.includes(serializeContext(prepared.hostContext)));
+    assert.ok(text.includes(serializeContext([prepared.tools[0]])));
+    assert.ok(!text.includes(serializeContext(prepared.tools)));
+  }
+  const input = body(), { gemini, seen } = fake();
+  input.tools[0].functionDeclarations.push(input.tools[0].functionDeclarations[0]);
+  await assert.rejects(gemini.generate('a', input), { code: 'INVALID_TOOL_DECLARATION' });
+  assert.equal(seen.length, 0);
+});
+
+test('compacted continue preserves evidence, tool updates, account gaps and the checkpoint across restart', async t => {
+  const fs = await import('node:fs/promises'), os = await import('node:os'), path = await import('node:path');
+  const { createPersistentContinuationStore } = await import('../src/session-persistence.mjs');
+  const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'bridge-compact-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const options = { conversationId: 'compact-continue' }, outgoing = [];
+  const full = body();
+  const evidence = { completed: '写入配置', failed: '验收 E17', next: '核对环境变量' };
+  full.contents[2].parts[0].functionResponse.response = evidence;
+  full.contents.at(-1).parts = [{ text: '继续' }];
+  const provider = { async runTurn(account, request, onDelta, context) {
+    const text = context.wireMessages?.[0].content ?? request.messages[0].content;
+    outgoing.push(text);
+    let reply;
+    if (!context.continuation) {
+      const host = JSON.parse(text.split('HOST_CONTEXT:\n')[1].split('\n\nAVAILABLE_TOOLS:')[0]);
+      assert.equal(host.contents.at(-1).parts[0].text, '继续');
+      const event = host.contents[2].parts[0].functionResponse;
+      assert.equal(event.id, host.contents[1].parts[1].functionCall.id);
+      const { completed, failed, next } = event.response;
+      reply = { role: 'assistant', content: `${completed}已完成，停在${failed}，下一步${next}` };
+    } else {
+      assert.equal(context.continuation.expectedConvId, `remote-${account}`);
+      reply = text.includes('AVAILABLE_TOOLS_UPDATE:') ? toolMessage([call('inspect_env', {}, 'inspect-1')]) : undefined;
+    }
+    return complete(reply, { continuationHandle: { ...sessionHandle(), conversationId: `remote-${account}` } });
+  } };
+  const open = async () => createGemini({ stageContext: false, provider, getAccessToken: async () => 'fixture',
+    continuationStore: await createPersistentContinuationStore({ dataDir: root }) });
+  let gemini = await open();
+  const first = await gemini.generate('a', full, options);
+  assert.deepEqual(plain(first.response.candidates[0].content.parts), [{ text: '写入配置已完成，停在验收 E17，下一步核对环境变量' }]);
+  assert.equal(first.session.reason, 'first_request');
+  const second = followedBy(full, first.response, '核对环境变量');
+  second.tools[0].functionDeclarations.push(tool('inspect_env', { type: 'object', properties: {}, additionalProperties: false }));
+  const updated = await gemini.generate('a', second, options);
+  assert.equal(updated.session.reason, 'matched_history');
+  const third = followedBy(second, updated.response, '继续');
+  third.contents.splice(-1, 0, { role: 'user', parts: [{ functionResponse: { name: 'inspect_env', id: 'inspect-1', response: { result: 'missing key' } } }] });
+  const other = await gemini.generate('b', third, options);
+  assert.equal(other.session.reason, 'first_request');
+  const fourth = followedBy(third, other.response, '继续');
+  const caught = await gemini.generate('a', fourth, options);
+  assert.equal(caught.session.reason, 'account_catch_up');
+  assert.deepEqual(JSON.parse(outgoing[3].split('HOST_CONTEXT_DELTA:\n')[1]).contents, fourth.contents.slice(second.contents.length + 1));
+  assert.match(outgoing[3], /Do not replay/);
+  const fifth = followedBy(fourth, caught.response, '继续');
+  gemini = await open();
+  const final = await gemini.generate('a', fifth, options);
+  assert.equal(final.session.reason, 'matched_history');
+  assert.deepEqual(JSON.parse(outgoing[4].split('HOST_CONTEXT_DELTA:\n')[1]).contents, fifth.contents.slice(-1));
+  assert.equal(gemini.getMapping({ accountId: 'a', ...options }).syncedMessageCount, fifth.contents.length);
+  assert.equal(outgoing.length, 5);
+});
+
+
+test('staging accepts an exactly framed receipt and rejects extra content or a missing handle', async () => {
+  for (const outcome of ['fenced', 'extra', 'missing']) {
+    const metrics = {}; let calls = 0;
+    const gemini = createGemini({ getAccessToken: async () => 'fixture', provider: { async runTurn(account, request) {
+      calls++;
+      const token = /CONTEXT_RECEIPT=([a-f0-9]{32})/.exec(request.messages[0].content)?.[1];
+      if (!token) return complete(undefined, { continuationHandle: sessionHandle() });
+      return complete(undefined, { content: outcome === 'extra' ? token + ' done' : '```text\n' + token + '\n```',
+        continuationHandle: outcome === 'missing' ? null : sessionHandle() });
+    } } });
+    const op = gemini.generate('a', body(), { conversationId: 'framing', onRequestMetrics: m => Object.assign(metrics, m) });
+    if (outcome === 'fenced') { await op; assert.equal(calls, 2); }
+    else {
+      await assert.rejects(op, { code: 'CONTEXT_CHECK_FAILED' });
+      assert.equal(metrics.receiptFailure, outcome === 'extra' ? 'value' : 'remote');
+      assert.equal(calls, 1);
+      assert.equal(gemini.getMapping({ accountId: 'a', conversationId: 'framing' }).syncedMessageCount, 0);
+    }
   }
 });

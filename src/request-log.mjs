@@ -46,6 +46,7 @@ const metricValidators = {
   reason: oneOf(['first_request', 'matched_history', 'account_catch_up', 'manual_sync', 'no_host_session', 'receipt_check', 'connection_check']),
   contextSyncPromptBytes: value => bounded(value, MAX_BYTES),
   contextCheckPromptBytes: value => bounded(value, MAX_BYTES),
+  receiptFailure: oneOf(['value', 'remote', 'checkpoint']),
   contextBlockReason: oneOf(['short_history', 'prefix_mismatch', 'unmatched_tool_result', 'empty_delta']),
   delivery: oneOf(['detached', 'reattached', 'written', 'undelivered']),
   expectedHistoryMessages: value => bounded(value, MAX_COUNT),

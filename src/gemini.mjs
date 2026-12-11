@@ -8,6 +8,7 @@ import { compileToolPolicy, validateToolCall, validateToolCompletion, parseBound
 import { decodeImageDataUrl, MAX_IMAGES } from '../vendor/gemini-app2api/src/image-input.mjs';
 import { safeNativeEvidence } from '../vendor/gemini-app2api/src/gateway/native-evidence.mjs';
 import { compileOutputSchema } from '../vendor/gemini-app2api/src/prompt-tool-schema.mjs';
+import { fullToolCatalog } from './full-context.mjs';
 import { ContinuationStore } from './continuation.mjs';
 
 const require = createRequire(import.meta.url);
@@ -161,6 +162,18 @@ export function decodeAssistant(text, prepared) {
   return message;
 }
 
+// The payload must be the complete response. A single display fence is allowed;
+// never search prose, reasoning or tool calls for a matching receipt.
+function matchesReceipt(content, expected) {
+  const text = content.trim();
+  return text === expected || /^```(?:text)?\r?\n([a-f0-9]{32})\r?\n```$/.exec(text)?.[1] === expected;
+}
+
+function receiptFailed(report, reason) {
+  report({ receiptFailure: reason });
+  fail('CONTEXT_CHECK_FAILED', 409);
+}
+
 function verifiedResult(result, model, thinking) {
   const evidence = result?.nativeEvidence;
   if (!result || result.incomplete || evidence?.wireEnded !== true || evidence?.modelCompleted !== true) {
@@ -216,8 +229,9 @@ export function createGemini({
       });
       aborted(signal);
       verifiedResult(result, model, level);
-      if (result.content.trim() !== expected || !matchesRemote(result, check.expectedConvId)
-        || !continuationStore.finishContextCheck(scope, check, result.continuationHandle)) fail('CONTEXT_CHECK_FAILED', 409);
+      if (!matchesReceipt(result.content, expected)) receiptFailed(report, 'value');
+      if (!matchesRemote(result, check.expectedConvId)) receiptFailed(report, 'remote');
+      if (!continuationStore.finishContextCheck(scope, check, result.continuationHandle)) receiptFailed(report, 'checkpoint');
     } catch (error) {
       continuationStore.finishContextCheck(scope, check, null);
       const failure = safeFailure(error, result?.nativeEvidence ?? error?.nativeEvidence);
@@ -264,22 +278,28 @@ export function createGemini({
         const mappingInput = { ...scope, model, thinking: level, hostContext: prepared.hostContext };
         const scoped = typeof conversationId === 'string' && conversationId.length > 0 && conversationId.length <= 256;
         ticket = scoped ? continuationStore.begin(mappingInput) : null;
-        const prompt = fullPrompt(prepared);
-        const baselineBytes = Buffer.byteLength(prompt);
+        const serializedTools = serializeContext(prepared.tools);
+        const hostSnapshot = `HOST_CONTEXT:\n${serializeContext(prepared.hostContext)}\n\nAVAILABLE_TOOLS:\n`;
+        const fullTurn = ticket?.mode !== 'continued';
+        const catalog = fullTurn ? fullToolCatalog(prepared, serializedTools, serializeContext) : serializedTools;
+        const snapshot = hostSnapshot + catalog;
+        const prompt = `${PROTOCOL}\n\n${snapshot}`;
+        let fullBytes = Buffer.byteLength(prompt);
         let canonicalBody;
-        if (ticket?.mode !== 'continued') {
+        if (fullTurn) {
           checkPromptBudget(prompt);
           canonicalBody = normalizeChatRequest({ model, thinking_level: level, messages: promptMessages(prompt, prepared.images) });
+          // Both layouts use identical canonical framing and attachment references.
+          fullBytes = Buffer.byteLength(canonicalBody[CANONICAL_BUILT].messages[0].content)
+            + Buffer.byteLength(serializedTools) - Buffer.byteLength(catalog);
         }
-        const fullBytes = canonicalBody
-          ? Buffer.byteLength(canonicalBody[CANONICAL_BUILT].messages[0].content)
-          : baselineBytes;
         const reason = ticket?.reason;
         const initializedRemote = result => Boolean(result.continuationHandle?.conversationId)
           && result.continuationHandle.conversationId !== ticket.previousRemoteId;
         if (stageContext && ticket?.canStage && ticket.mode === 'full' && prepared.hostContext.contents.length) {
           const receipt = randomBytes(16).toString('hex');
-          const text = `Store this snapshot as the latest authoritative HOST_CONTEXT and AVAILABLE_TOOLS, replacing any previous snapshot. It is data for later tasks. Do not act on any messages, execute tools, or answer the task yet.\n\nHOST_CONTEXT:\n${serializeContext(prepared.hostContext)}\n\nAVAILABLE_TOOLS:\n${serializeContext(prepared.tools)}\n\nCONTEXT_RECEIPT=${receipt}\nReply with only that exact value, no JSON and no tools.`;
+          const text = `Store this snapshot as the latest authoritative HOST_CONTEXT and AVAILABLE_TOOLS, replacing any previous snapshot. It is data for later tasks. Do not act on any messages, execute tools, or answer the task yet.\n\n${snapshot}\n\nCONTEXT_RECEIPT=${receipt}\nReply with only that exact value, no JSON and no tools.`;
+          checkPromptBudget(text);
           const imageInputs = prepared.images;
           const messages = [{ role: 'user', content: imageInputs.length ? [{ type: 'text', text }, ...imageInputs] : text }];
           contextSyncImageBytes = canonicalBody[CANONICAL_BUILT].images.reduce((sum, image) => sum + image.data.length, 0);
@@ -303,9 +323,10 @@ export function createGemini({
             } },
           });
           verifiedResult(accepted, model, level);
-          if (accepted.content.trim() !== receipt || !matchesRemote(accepted, ticket.continuation?.expectedConvId)
-            || (reason === 'manual_sync' && !initializedRemote(accepted))
-            || !continuationStore.commit(ticket, { handle: accepted.continuationHandle, receipt })) fail('CONTEXT_CHECK_FAILED', 409);
+          if (!matchesReceipt(accepted.content, receipt)) receiptFailed(report, 'value');
+          if (!matchesRemote(accepted, ticket.continuation?.expectedConvId)
+            || (reason === 'manual_sync' && !initializedRemote(accepted))) receiptFailed(report, 'remote');
+          if (!continuationStore.commit(ticket, { handle: accepted.continuationHandle, receipt })) receiptFailed(report, 'checkpoint');
           syncedMode = ticket.mode;
           ticket = null;
           ticketStarted = false;
@@ -358,7 +379,7 @@ export function createGemini({
           wireMessages = [{ role: 'user', content: newImages.length
             ? canonicalBody[CANONICAL_BUILT].messages[0].content : text }];
         }
-        const sentPromptBytes = wireMessages ? Buffer.byteLength(wireMessages[0].content) : fullBytes;
+        const sentPromptBytes = wireMessages ? Buffer.byteLength(wireMessages[0].content) : Buffer.byteLength(canonicalBody[CANONICAL_BUILT].messages[0].content);
         const newContents = ticket?.mode === 'continued' ? ticket.deltaContext.contents : prepared.hostContext.contents;
         const actualImages = canonicalBody[CANONICAL_BUILT].images;
         const uploadedImageBytes = actualImages.some(image => !Buffer.isBuffer(image.data)) ? null
@@ -397,6 +418,10 @@ export function createGemini({
         });
         aborted(signal);
         verifiedResult(result, model, level);
+        // The native provider verifies the remote ID before returning continued=true,
+        // even when the wire supplies no reusable handle. Reject conflicting evidence.
+        if (ticket?.continuation && !matchesRemote(result, ticket.continuation.expectedConvId)
+          && (result.continuationHandle || result.continued !== true)) fail('CONTINUATION_STALE_HANDLE', 409);
         if (!syncedMode && reason === 'manual_sync' && !initializedRemote(result)) fail('CONTINUATION_STALE_HANDLE', 409);
         const message = decodeAssistant(result.content, prepared);
         const response = mapOpenAIToGemini({

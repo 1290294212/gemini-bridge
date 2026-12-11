@@ -186,6 +186,7 @@ function renderRequestLog() {
     CONTEXT_SYNC_REQUIRED: '本次无法确认安全续接', CONTEXT_CHECK_FAILED: '远端检查未通过',
     NATIVE_TURN_TIMEOUT: 'Gemini 响应超时', INVALID_TOOL_JSON: '工具回复格式有误',
   };
+  const receiptFailures = { value: '回执内容不匹配', remote: '远端会话未确认', checkpoint: '同步进度未能确认' };
   const contextBlocks = { short_history: '宿主历史短于已确认历史', prefix_mismatch: '已确认历史内容有变化',
     unmatched_tool_result: '新增部分包含无法确认的消息或工具结果', empty_delta: '宿主尚未提供新增内容' };
   const deliveries = { detached: '连接断开', reattached: '已重新接入', written: '已写入宿主连接', undelivered: '未写入宿主连接' };
@@ -281,7 +282,7 @@ function renderRequestLog() {
         ['模型校验', lookup(identityFailures, record.identityFailure)], ['归属模型', lookup(attributionModels, record.attributionModel)],
         ['上游回退', record.fallback === 1 ? '是' : undefined],
         ['降级原因码', record.downgradeReason > 0 ? String(record.downgradeReason) : undefined],
-        ['工具格式', record.toolProtocolReason],
+        ['同步回执', lookup(receiptFailures, record.receiptFailure)], ['工具格式', record.toolProtocolReason],
       ]],
     ];
     const diagnosticBody = textNode('div', 'request-diagnostic-groups');
