@@ -618,27 +618,10 @@ p {
   overflow-wrap: anywhere;
 }
 
-#sync-context,
 #reset-mapping {
   min-height: 26px;
   padding: 3px 9px;
   font-size: 11px;
-}
-
-#sync-context {
-  border-color: color-mix(in srgb, var(--accent) 32%, var(--line));
-  color: var(--accent-fg);
-  background: color-mix(in srgb, var(--accent) 7%, transparent);
-}
-
-#sync-context:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--accent) 14%, transparent);
-}
-
-#sync-context:disabled {
-  color: var(--soft);
-  border-color: var(--line);
-  background: transparent;
 }
 
 #reset-mapping {
@@ -860,7 +843,6 @@ button.subtle:hover:not(:disabled) {
 
 /* 按钮极简 SVG 遮罩微图标（不破坏 textContent 断言） */
 #edit-selection::before,
-#sync-context::before,
 #reset-mapping::before {
   content: "";
   width: 12px;
@@ -879,11 +861,6 @@ button.subtle:hover:not(:disabled) {
 #edit-selection::before {
   -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='%23000' d='M12.146.854a.5.5 0 0 1 .708 0l2.292 2.292a.5.5 0 0 1 0 .708l-9.5 9.5a.5.5 0 0 1-.233.131l-4 1a.5.5 0 0 1-.606-.606l1-4a.5.5 0 0 1 .131-.232l9.5-9.5ZM11.207 3.5 12.5 4.793 13.793 3.5 12.5 2.207 11.207 3.5ZM11.793 5.5 10.5 4.207 3.94 10.768l-.646 2.585 2.585-.646L11.793 5.5Z'/%3E%3C/svg%3E");
   mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='%23000' d='M12.146.854a.5.5 0 0 1 .708 0l2.292 2.292a.5.5 0 0 1 0 .708l-9.5 9.5a.5.5 0 0 1-.233.131l-4 1a.5.5 0 0 1-.606-.606l1-4a.5.5 0 0 1 .131-.232l9.5-9.5ZM11.207 3.5 12.5 4.793 13.793 3.5 12.5 2.207 11.207 3.5ZM11.793 5.5 10.5 4.207 3.94 10.768l-.646 2.585 2.585-.646L11.793 5.5Z'/%3E%3C/svg%3E");
-}
-
-#sync-context::before {
-  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='%23000' d='M11.534 7h3.932a.25.25 0 0 1 .192.41l-1.966 2.36a.25.25 0 0 1-.384 0l-1.966-2.36a.25.25 0 0 1 .192-.41Zm-11 2h3.932a.25.25 0 0 0 .192-.41L2.692 6.23a.25.25 0 0 0-.384 0L.342 8.59A.25.25 0 0 0 .534 9ZM8 3a5 5 0 0 0-4.546 2.916.5.5 0 0 1-.908-.417A6 6 0 0 1 13.45 4.5a.5.5 0 1 1-.894.45A5 5 0 0 0 8 3Zm4.546 7.084a.5.5 0 0 1 .908.417A6 6 0 0 1 2.55 11.5a.5.5 0 1 1 .894-.45A5 5 0 0 0 12.546 10.084Z'/%3E%3C/svg%3E");
-  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='%23000' d='M11.534 7h3.932a.25.25 0 0 1 .192.41l-1.966 2.36a.25.25 0 0 1-.384 0l-1.966-2.36a.25.25 0 0 1 .192-.41Zm-11 2h3.932a.25.25 0 0 0 .192-.41L2.692 6.23a.25.25 0 0 0-.384 0L.342 8.59A.25.25 0 0 0 .534 9ZM8 3a5 5 0 0 0-4.546 2.916.5.5 0 0 1-.908-.417A6 6 0 0 1 13.45 4.5a.5.5 0 1 1-.894.45A5 5 0 0 0 8 3Zm4.546 7.084a.5.5 0 0 1 .908.417A6 6 0 0 1 2.55 11.5a.5.5 0 1 1 .894-.45A5 5 0 0 0 12.546 10.084Z'/%3E%3C/svg%3E");
 }
 
 #reset-mapping::before {

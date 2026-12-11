@@ -16,6 +16,22 @@ function hostAnnotated(assistant) {
   }
   return projected;
 }
+function matchesPrefix(contents, { prefixLength, prefixHashes }) {
+  const prefix = contents.slice(0, prefixLength);
+  if (prefixHashes.includes(hash(prefix))) return true;
+
+  // Antigravity can annotate only the first call of a parallel response.
+  // Try the original unannotated form against the saved digest, including
+  // checkpoints written before support for this host representation.
+  const assistant = prefix.at(-1);
+  if (assistant?.role !== 'model' || !Array.isArray(assistant.parts)) return false;
+  const callParts = assistant.parts.filter(part => part?.functionCall);
+  if (callParts.length < 2 || callParts[0].thoughtSignature !== HOST_VALIDATOR_ANNOTATION) return false;
+  const original = copy(assistant);
+  delete original.parts.find(part => part?.functionCall).thoughtSignature;
+  prefix[prefix.length - 1] = original;
+  return prefixHashes.includes(hash(prefix));
+}
 function deltaSafe(messages, toolCalls) {
   const seen = new Set();
   return messages.every(message => {
@@ -157,7 +173,7 @@ export class ContinuationStore {
     const contextFieldHashes = fields(context), unsupportedMedia = media(hostContext);
     const manual = prior?.syncPending === true;
     const prefixMatches = prior && contents.length >= prior.prefixLength
-      && prior.prefixHashes.includes(hash(contents.slice(0, prior.prefixLength)))
+      && matchesPrefix(contents, prior)
       && deltaSafe(contents.slice(prior.prefixLength), prior.toolCalls);
     if (prior && !manual) {
       if (prior.status === 'blocked') fail(prior.blockedReason === 'unsupported_media' ? 'UNSUPPORTED_MEDIA_CONTINUATION' : 'CONTEXT_SYNC_REQUIRED');
@@ -261,10 +277,10 @@ export class ContinuationStore {
       if ((accountId !== undefined && entry.accountId !== accountId)
         || (conversationId !== undefined && entry.conversationId !== conversationId)) continue;
       if (this.#pending.has(key)) fail('CONTINUATION_BUSY');
-      if (entry.status === 'blocked' && entry.blockedReason === 'request_failed'
+      if (entry.status === 'blocked' && ['request_failed', 'history_changed'].includes(entry.blockedReason)
         && validHandle(entry.handle) && entry.prefixLength > 0 && entry.prefixHashes.length > 0) {
-        // The failed response was never accepted or executed by the host. An
-        // explicit retry starts again from the last verified parent, not its draft.
+        // Recheck the complete saved prefix and new tool results at the next send.
+        // Explicit retry never advances the checkpoint or authorizes full context.
         entry.status = 'mapped'; entry.blockedReason = null;
       }
     }

@@ -45,7 +45,7 @@
 | `mapping-last-sync` | 最后一次已确认同步时间 |
 | `mapping-last-incremental` | 当前版本最后增量时间 |
 | `mapping-progress` | 已确认传入宿主消息数 |
-| `sync-context` | 排队下次同步，不即时生成 |
+| `sync-status` / `sync-context` | 同步状态标签及“重新同步”按钮，排队下次同步 |
 | `reset-mapping` | 文案“取消映射”，只取消当前精确范围 |
 | `request-spinner` | 只在实际请求进行中显示，装饰性 `aria-hidden` |
 | `activity-origin` / `activity` | 请求状态与明细 |
@@ -53,14 +53,14 @@
 
 ## 同步语义：不能仅靠改文案改变
 
-- 点击“上下文同步”只设 `syncPending=true`。下一次原聊天发送才拿到最新完整上下文。
+- 点击“重新同步”只设 `syncPending=true`。下一次原聊天发送才拿到最新完整上下文。
 - 有效且历史连续时，向同一 Gemini 会话发送权威完整快照，覆盖旧上下文及工具清单；之后继续增量。
 - 映射按账号 + 宿主 CID 持久保存；不因时间、调用次数、重启、模型/思考档位变化或失败而自动初始化。切换账号时复用该账号已有映射。
 - 历史编辑、分支、压缩或不支持续接的数据形态显示 `blocked`，保留成功进度，等待用户手动同步或取消映射。非历史上下文字段变化使用增量。
 - “取消映射”放弃当前本机游标，下次新建，不删除宿主/远端聊天。
 - 上述操作要求当前账号/CID/模型/思考档位及远端 ID 快照仍匹配，且宿主空闲、无未保存配置；失败显示固定错误，不自动重试。
 - 同步进度不是模型失忆检测。不要把按钮点击或未验证回复画成同步成功；缺少新 handle 时保留可确认的进度，同时明确标为需要恢复，不能显示可继续增量。
-- “允许重试”只为 `request_failed` 且仍有已验证成功检查点的映射恢复下一次增量资格，不允许隐式全量。中断或历史不匹配仍保持阻止。
+- “允许重试”对保有成功检查点的 `request_failed` 或 `history_changed` 映射开放重新校验。下一次发送仍须验证已确认历史和新增工具结果。中断或再次校验失败时保持阻止。
 
 ## 状态/API
 
@@ -107,7 +107,7 @@
 ```sh
 node --test test/*.test.mjs
 node scripts/package.mjs ./releases
-agy plugin validate ./releases/gemini-bridge-for-antigravity-1.3.0.zip --strict
+agy plugin validate ./releases/gemini-bridge-for-antigravity-1.3.1.zip --strict
 ```
 
 样式改完至少检查：窄侧栏无溢出、三个页签及键盘切换、表单展开/保存/取消、无账号、无映射、blocked、排队同步、忙碌/未知/错误、缺少新游标、长 ID、逐次日志展开保留和减少动态偏好。使用合成数据即可做外观验证，不需要接触真实 Token 或业务项目。

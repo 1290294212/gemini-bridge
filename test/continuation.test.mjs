@@ -142,6 +142,40 @@ test('actual offered tool identities and host validator annotation remain mandat
     else assert.throws(() => store.begin(request), { code: 'CONTEXT_SYNC_REQUIRED' }, mutation);
   }
 });
+test('parallel tool results continue from an existing checkpoint with the fixed first-call annotation', () => {
+  for (const mutation of ['none', 'other-signature', 'changed-args', 'wrong-result-id', 'changed-history']) {
+    const store = new ContinuationStore();
+    const calls = ['read-1', 'read-2', 'git-1'].map((id, index) => ({
+      id, name: index === 2 ? 'run_command' : 'read_file', args: { value: index },
+    }));
+    const request = seed(store, input(), { role: 'model', parts: calls.map(functionCall => ({ functionCall })) });
+    const snapshot = store.exportState();
+    snapshot.records[0].status = 'blocked';
+    snapshot.records[0].blockedReason = 'history_changed';
+    const restored = new ContinuationStore({ snapshot });
+    restored.allowRetry(request);
+    const parts = request.hostContext.contents[1].parts;
+    parts[0].thoughtSignature = 'c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I=';
+    request.hostContext.contents[2] = { role: 'model', parts: calls.map(({ id, name }) => ({
+      functionResponse: { id, name, response: { output: 'result' } },
+    })) };
+    if (mutation === 'other-signature') parts[1].thoughtSignature = 'unrecognized';
+    if (mutation === 'changed-args') parts[1].functionCall.args.value = 99;
+    if (mutation === 'wrong-result-id') request.hostContext.contents[2].parts[0].functionResponse.id = 'wrong';
+    if (mutation === 'changed-history') request.hostContext.contents[0].parts[0].text = 'edited';
+    if (mutation !== 'none') {
+      assert.throws(() => restored.begin(request), { code: 'CONTEXT_SYNC_REQUIRED' }, mutation);
+      continue;
+    }
+    const ticket = restored.begin(request);
+    assert.equal(ticket.mode, 'continued');
+    assert.equal(ticket.continuation.expectedConvId, 'remote-one');
+    assert.deepEqual(ticket.deltaContext.contents, request.hostContext.contents.slice(-1));
+    assert.equal(restored.commit(ticket, { handle: handle(), assistant }), true);
+    assert.equal(restored.getMapping(request).syncVersion, 1);
+    assert.equal(restored.begin(next(request)).mode, 'continued');
+  }
+});
 test('in-flight scope is busy across model changes and stale commits cannot restore it', () => {
   const store = new ContinuationStore(), request = seed(store), ticket = store.begin(request);
   assert.equal(store.getMapping(request).status, 'busy');

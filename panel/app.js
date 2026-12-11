@@ -113,11 +113,11 @@ function renderRequestLog() {
     fallback: '上游启用回退', provider_reason: '上游报告降级', missing_identity: '缺少身份信息' };
   const attributionModels = { 'gemini-neon': 'Gemini Neon', 'gemini-carbon': 'Gemini Carbon',
     'gemini-hydrogen': 'Gemini Hydrogen', 'gemini-flash-lite': 'Gemini Flash Lite', unknown: '未知' };
-  for (const [index, record] of records.entries()) {
+  for (const record of records) {
     const detail = document.createElement('details');
     detail.className = 'request-detail';
     detail.dataset.requestId = record.id;
-    detail.open = openIds.has(record.id) || index === 0 && openIds.size === 0;
+    detail.open = openIds.has(record.id);
     const summary = document.createElement('summary');
     const mode = record.mode === 'full' && record.reason === 'manual_sync' ? '手动重新初始化'
       : modes[record.mode] || (record.providerAttempts === 0 && record.status !== 'running' ? '未发送' : '等待测量');
@@ -182,7 +182,12 @@ function renderMapping() {
   if (mediaSynced && !mapping.lastIncrementalAt) $('mapping-last-incremental').textContent = '暂无（全量模式）';
   $('mapping-progress').textContent = version
     ? `已确认同步 ${mapping.syncedMessageCount ?? 0} 条宿主消息` : '尚未同步';
-  $('sync-context').textContent = mapping?.syncPending ? '已安排同步' : '上下文同步';
+  const syncStatus = mapping?.syncPending ? '待同步'
+    : mapping?.status === 'blocked' ? '需同步'
+    : version && (mapping?.status === 'mapped' || mapping?.status === 'busy') ? '已同步' : '未同步';
+  $('sync-status').textContent = syncStatus;
+  $('sync-status').className = 'badge' + (syncStatus === '已同步' ? ' badge-ok'
+    : syncStatus === '未同步' ? '' : ' badge-warn');
   $('mapping-help').textContent = !conversationId ? '在 Antigravity 会话中打开面板后查看映射。'
     : !saved ? '先保存接管账号和模型，发送时建立对应映射。'
     : mapping?.syncPending ? '下次发送时完整同步最新上下文，成功后恢复增量。'

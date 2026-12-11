@@ -16,7 +16,7 @@
         <img class="mark" src="/logo.svg" alt="" width="26" height="26" aria-hidden="true">
         <div class="brand-title">
           <h1>Gemini Bridge for Antigravity</h1>
-          <span class="badge">v1.3.0</span>
+          <span class="badge">v1.3.1</span>
         </div>
       </div>
       <span id="session-id" class="session-pill" title="当前会话 ID"></span>
@@ -139,7 +139,10 @@
         </dl>
         <div class="context-sync-heading">
           <h3>上下文同步 <span id="mapping-version" class="badge">未初始化</span></h3>
-          <button id="sync-context" type="button" disabled>上下文同步</button>
+          <div class="badge-group">
+            <span id="sync-status" class="badge" role="status">未同步</span>
+            <button id="sync-context" class="subtle" type="button" disabled>重新同步</button>
+          </div>
         </div>
         <dl class="sync-details">
           <div><dt>上次完整同步</dt><dd id="mapping-initialized">—</dd></div>
