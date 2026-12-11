@@ -189,6 +189,7 @@ test('the unified sync button queues catch-up and the remote check stays indepen
   await page.get('check-context').onclick();
   assert.equal(page.requests.filter(request => request.route === '/api/mapping/check').length, 1);
   await page.get('sync-context').onclick();
+  await page.get('confirm-sync-context').onclick();
   assert.equal(page.get('sync-status').textContent, '待追平');
   assert.match(page.get('mapping-progress').textContent, /321/);
   assert.equal(page.requests.filter(request => request.route === '/api/mapping/sync').length, 1);
@@ -242,6 +243,13 @@ test('mapping card follows the saved account and host conversation across both t
 test('reset uses the exact current mapping snapshot and waits for next send to rebuild', async () => {
   const page = await panel({ mapping: mapped() });
   await page.get('reset-mapping').onclick();
+  assert.equal(page.get('reset-mapping-dialog').open, true);
+  assert.ok(!page.requests.some(r => r.route === '/api/mapping/reset'));
+  page.get('cancel-reset-mapping').onclick();
+  assert.equal(page.get('reset-mapping-dialog').open, false);
+  assert.ok(!page.requests.some(r => r.route === '/api/mapping/reset'));
+  await page.get('reset-mapping').onclick();
+  await page.get('confirm-reset-mapping').onclick();
   const requests = page.requests.filter(request => request.route === '/api/mapping/reset');
   assert.equal(requests.length, 1);
   assert.deepEqual(requests[0].body, {
@@ -278,6 +286,7 @@ test('a late pre-reset poll cannot restore a discarded mapping in the panel', as
   page.delayNextState();
   const stalePoll = [...page.timers.values()].find(timer => timer.delay === 3000).callback();
   await page.get('reset-mapping').onclick();
+  await page.get('confirm-reset-mapping').onclick();
   page.resolveState(); await stalePoll;
   assert.equal(page.get('mapping-id').textContent, '—');
   assert.equal(page.get('reset-mapping').disabled, true);
@@ -313,6 +322,13 @@ test('sync version and confirmed times stay visible while incremental synchroniz
   assert.ok(page.get('mapping-last-sync').textContent !== '—');
   assert.equal(page.get('sync-context').disabled, false);
   await page.get('sync-context').onclick();
+  assert.equal(page.get('sync-context-dialog').open, true);
+  assert.ok(!page.requests.some(request => request.route === '/api/mapping/sync'));
+  page.get('cancel-sync-context').onclick();
+  assert.equal(page.get('sync-context-dialog').open, false);
+  assert.ok(!page.requests.some(request => request.route === '/api/mapping/sync'));
+  await page.get('sync-context').onclick();
+  await page.get('confirm-sync-context').onclick();
   assert.equal(page.get('mapping-version').textContent, 'v3');
   assert.equal(page.get('sync-status').textContent, '待追平');
   assert.match(page.get('mapping-help').textContent, /下次发送.*只补发/);
@@ -385,7 +401,9 @@ test('request inspector displays exact byte and time measurements and no fake qu
   assert.equal(diagnostic.open, false);
   assert.deepEqual(findAll(diagnostic, el => el.tag === 'h4').map(el => el.textContent), ['传输与响应', '上下文']);
   const texts = findAll(page.get('request-log'), () => true).map(node => node.textContent).join('\n');
-  assert.match(texts, /1,433 B/);
+  assert.match(texts, /1\.4 KB/);
+  assert.match(texts, /1\.22 MB/);
+  assert.ok(findAll(row, el => el.title === '1,433 B').length);
   assert.match(texts, /2\.50 s/);
   assert.match(texts, /800 ms/);
   assert.match(texts, /增量/);
@@ -509,6 +527,7 @@ test('an interrupted first initialization requires explicit reset before replay'
   await page.get('retry').onclick();
   assert.ok(!page.requests.some(request => ['/api/retry', '/api/mapping/sync'].includes(request.route)));
   await page.get('reset-mapping').onclick();
+  await page.get('confirm-reset-mapping').onclick();
   assert.equal(page.requests.find(request => request.route === '/api/mapping/reset').body.geminiConversationId, null);
 });
 

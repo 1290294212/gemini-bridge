@@ -150,6 +150,20 @@ p {
   white-space: nowrap;
 }
 
+.topbar .brand-title > .badge,
+.topbar .session-pill {
+  --tag-blue: #69aaff;
+  color: color-mix(in srgb, var(--tag-blue) 46%, var(--text));
+  border-color: color-mix(in srgb, var(--tag-blue) 38%, var(--hairline));
+  background: color-mix(in srgb, var(--tag-blue) 15%, var(--surface));
+}
+
+.topbar .session-pill {
+  --tag-blue: #8cb4dc;
+  border-color: color-mix(in srgb, var(--tag-blue) 28%, var(--hairline));
+  background: color-mix(in srgb, var(--tag-blue) 10%, var(--surface));
+}
+
 .badge-accent {
   color: var(--accent-fg);
   border-color: color-mix(in srgb, var(--accent) 36%, var(--line));
@@ -428,17 +442,45 @@ p {
 
 /* Tab 分段导航 */
 .tabs {
+  --tab-gap: 3px;
+  position: relative;
+  isolation: isolate;
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 3px;
-  padding: 3px;
+  gap: var(--tab-gap);
+  padding: var(--tab-gap);
   margin-bottom: 9px;
   border-radius: 8px;
   border: 1px solid var(--line);
   background: var(--surface-inset);
 }
 
+/* Anchor the moving surface to the first grid track so it follows panel resizes. */
+.tabs::before {
+  content: "";
+  position: absolute;
+  grid-area: 1 / 1 / 2 / 2;
+  inset: 0;
+  pointer-events: none;
+  border: 1px solid var(--line);
+  border-radius: 5.5px;
+  background: var(--surface);
+  box-shadow: 0 1px 2px color-mix(in srgb, #000 18%, transparent);
+  transform: translateX(0);
+  transition: transform 240ms cubic-bezier(.22,.75,.25,1);
+}
+.tabs:has(#tab-accounts[aria-selected="true"])::before {
+  transform: translateX(calc(100% + var(--tab-gap)));
+}
+.tabs:has(#tab-logs[aria-selected="true"])::before {
+  transform: translateX(calc(200% + 2 * var(--tab-gap)));
+}
+@media (prefers-reduced-motion: reduce) {
+  .tabs::before { transition: none; }
+}
+
 .tab {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -459,12 +501,11 @@ p {
   background: var(--surface-hover);
 }
 
-.tab.active {
+.tabs .tab.active {
   color: var(--text);
   font-weight: 600;
-  background: var(--surface);
-  border-color: var(--line);
-  box-shadow: 0 1px 2px color-mix(in srgb, #000 18%, transparent);
+  background: transparent;
+  border-color: transparent;
 }
 
 .count-pill {
@@ -625,6 +666,43 @@ p {
   overflow-wrap: anywhere;
 }
 
+/* Colors follow the host foreground and surface in both panel themes. */
+#panel-session {
+  --config-hue: #5185ec;
+  --mapping-hue: #9772da;
+  --sync-hue: #20a797;
+}
+.configuration-card { --section-hue: var(--config-hue); }
+.mapping-card { --section-hue: var(--mapping-hue); }
+.configuration-card, .mapping-card {
+  background: linear-gradient(135deg, color-mix(in srgb, var(--section-hue) 8%, var(--surface)) 0%, var(--surface-card) 76%);
+  border-color: color-mix(in srgb, var(--section-hue) 24%, var(--hairline));
+}
+.configuration-card h2, .mapping-card h2 {
+  color: color-mix(in srgb, var(--section-hue) 43%, var(--text));
+}
+.binding-summary, .mapping-details > div, .sync-details > div {
+  --tile-hue: var(--section-hue);
+  border-color: color-mix(in srgb, var(--tile-hue) 23%, var(--hairline));
+  background: color-mix(in srgb, var(--tile-hue) 8%, var(--surface));
+}
+.binding-summary { color: color-mix(in srgb, var(--config-hue) 34%, var(--text)); }
+.mapping-details > div:first-child { --tile-hue: var(--config-hue); }
+.mapping-details dt, .sync-details dt, .mapping-details code {
+  color: color-mix(in srgb, var(--tile-hue) 42%, var(--text));
+}
+.context-sync-heading { border-color: color-mix(in srgb, var(--sync-hue) 24%, var(--hairline)); }
+.context-sync-heading h3 { color: color-mix(in srgb, var(--sync-hue) 42%, var(--text)); }
+.sync-details > div { --tile-hue: var(--sync-hue); }
+.sync-details > div:last-child {
+  background: color-mix(in srgb, var(--sync-hue) 14%, var(--surface));
+  border-color: color-mix(in srgb, var(--sync-hue) 34%, var(--hairline));
+}
+#mapping-progress {
+  color: color-mix(in srgb, var(--sync-hue) 43%, var(--text));
+  font-weight: 600;
+}
+
 #reset-mapping {
   min-height: 26px;
   padding: 3px 9px;
@@ -641,6 +719,18 @@ p {
 }
 
 /* 3. 紧凑最近请求卡 */
+.log-info {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 12px;
+  margin-bottom: 8px;
+  border-color: color-mix(in srgb, var(--accent) 24%, var(--line));
+  background: color-mix(in srgb, var(--accent) 6%, var(--surface));
+}
+.log-info svg { flex: none; margin-top: 1px; color: var(--accent-fg); }
+.log-info p { margin: 0; font-size: 11.5px; line-height: 1.5; color: color-mix(in srgb, var(--text) 76%, var(--surface)); }
+
 .request-card {
   padding: 10px 13px;
   background: color-mix(in srgb, var(--text) 2%, var(--surface));
@@ -652,14 +742,34 @@ p {
   margin-block: 7px;
 }
 
+.request-detail[data-tone="ok"] { --request-tone: var(--ok); }
+.request-detail[data-tone="bad"] { --request-tone: var(--danger); }
+.request-detail[data-tone="warn"] { --request-tone: var(--warn); }
+.request-detail[data-tone="running"] { --request-tone: var(--accent-fg); }
 .request-detail {
+  --request-tone: var(--soft);
+  --request-ink: color-mix(in srgb, var(--request-tone) 58%, var(--text));
   min-width: 0;
   margin: 0;
   padding: 0;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--surface-inset);
+  border: 1px solid color-mix(in srgb, var(--request-tone) 32%, var(--line));
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--request-tone) 7%, var(--surface));
 }
+.request-detail[open] > summary {
+  background: color-mix(in srgb, var(--request-tone) 9%, transparent);
+  border-radius: 6px 6px 0 0;
+}
+.request-empty {
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: 7px;
+  min-height: 116px;
+  color: var(--soft);
+  font-size: 12px;
+}
+.request-empty svg { color: color-mix(in srgb, var(--accent) 45%, var(--soft)); }
 
 .request-detail > summary {
   display: grid;
@@ -690,7 +800,7 @@ p {
   flex: none;
   width: 5px;
   height: 5px;
-  border: solid var(--soft);
+  border: solid var(--request-ink);
   border-width: 0 1.5px 1.5px 0;
   transform: rotate(-45deg);
 }
@@ -712,14 +822,10 @@ p {
   font: 11px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
-.request-ok { color: var(--ok); }
-.request-bad { color: var(--danger); }
-.request-warn { color: var(--warn); }
-.request-running { color: var(--accent-fg); }
-
+.request-ok, .request-bad, .request-warn, .request-running { color: var(--request-ink); }
 .request-expanded {
   padding: 7px 9px 8px;
-  border-top: 1px solid var(--line);
+  border-top: 1px solid color-mix(in srgb, var(--request-tone) 23%, var(--hairline));
 }
 
 .request-metrics {
@@ -775,14 +881,14 @@ p {
 
 .request-diagnostics > summary {
   cursor: pointer;
-  color: var(--accent-fg);
+  color: var(--request-ink);
   font-size: 11px;
 }
 
 .request-diagnostic-groups {
   margin-top: 4px;
   padding-left: 9px;
-  border-left: 1px solid var(--line);
+  border-left: 2px solid color-mix(in srgb, var(--request-tone) 38%, var(--line));
 }
 
 .request-diagnostic-group + .request-diagnostic-group {
@@ -907,6 +1013,41 @@ select {
   cursor: pointer;
 }
 
+.selection-editor { border-top-color: color-mix(in srgb, var(--config-hue) 28%, var(--hairline)); }
+.selection-editor .fields { margin-top: 8px; }
+.account-field { --field-hue: var(--config-hue); }
+.model-field { --field-hue: var(--mapping-hue); }
+.thinking-field { --field-hue: var(--sync-hue); }
+.config-field { min-width: 0; color: color-mix(in srgb, var(--field-hue) 44%, var(--text)); }
+.config-field label { color: inherit; }
+.config-select { position: relative; }
+.config-select select {
+  appearance: none;
+  color: inherit;
+  background: color-mix(in srgb, var(--field-hue) 7%, var(--surface));
+  border-color: color-mix(in srgb, var(--field-hue) 40%, var(--hairline));
+  padding-inline-end: 29px;
+  text-overflow: ellipsis;
+}
+.config-select::after {
+  content: "";
+  position: absolute;
+  inset-inline-end: 12px;
+  top: calc(50% - 4px);
+  width: 6px;
+  height: 6px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+  pointer-events: none;
+}
+.config-select select:hover, .config-select select:focus-visible { border-color: currentColor; }
+.config-select select:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+@media (forced-colors: active) {
+  .config-select select { appearance: auto; }
+  .config-select::after { display: none; }
+}
+
 option {
   background: var(--surface);
   color: var(--text);
@@ -975,8 +1116,17 @@ button.subtle:hover:not(:disabled) {
   background: color-mix(in srgb, var(--accent) 10%, transparent);
 }
 
+#initialize-context {
+  color: var(--danger);
+}
+
+#initialize-context:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+}
+
 /* 按钮极简 SVG 遮罩微图标（不破坏 textContent 断言） */
 #edit-selection::before,
+#sync-context::before,
 #reset-mapping::before {
   content: "";
   width: 12px;
@@ -995,6 +1145,12 @@ button.subtle:hover:not(:disabled) {
 #edit-selection::before {
   -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='%23000' d='M12.146.854a.5.5 0 0 1 .708 0l2.292 2.292a.5.5 0 0 1 0 .708l-9.5 9.5a.5.5 0 0 1-.233.131l-4 1a.5.5 0 0 1-.606-.606l1-4a.5.5 0 0 1 .131-.232l9.5-9.5ZM11.207 3.5 12.5 4.793 13.793 3.5 12.5 2.207 11.207 3.5ZM11.793 5.5 10.5 4.207 3.94 10.768l-.646 2.585 2.585-.646L11.793 5.5Z'/%3E%3C/svg%3E");
   mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='%23000' d='M12.146.854a.5.5 0 0 1 .708 0l2.292 2.292a.5.5 0 0 1 0 .708l-9.5 9.5a.5.5 0 0 1-.233.131l-4 1a.5.5 0 0 1-.606-.606l1-4a.5.5 0 0 1 .131-.232l9.5-9.5ZM11.207 3.5 12.5 4.793 13.793 3.5 12.5 2.207 11.207 3.5ZM11.793 5.5 10.5 4.207 3.94 10.768l-.646 2.585 2.585-.646L11.793 5.5Z'/%3E%3C/svg%3E");
+}
+
+#sync-context::before {
+  --sync-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M13.3 6.5A5.5 5.5 0 0 0 3.5 4.8M13.5 2.9v3.8H9.8M2.7 9.5a5.5 5.5 0 0 0 9.8 1.7M2.5 13.1V9.3h3.7'/%3E%3C/svg%3E");
+  -webkit-mask-image: var(--sync-icon);
+  mask-image: var(--sync-icon);
 }
 
 #reset-mapping::before {
@@ -1066,16 +1222,20 @@ button.subtle:hover:not(:disabled) {
 }
 
 .account-row {
+  --tier-hue: #8794a7;
   padding: 10px 11px;
   border-radius: 8px;
-  border: 1px solid var(--line);
-  background: var(--surface);
+  border: 1px solid color-mix(in srgb, var(--tier-hue) 32%, var(--hairline));
+  background: linear-gradient(125deg, color-mix(in srgb, var(--tier-hue) 11%, var(--surface)), color-mix(in srgb, var(--tier-hue) 3%, var(--surface)));
   transition: border-color 0.15s ease;
 }
 
+.account-row:has(.badge-tier-pro) { --tier-hue: #609af8; }
+.account-row:has(.badge-tier-ultra) { --tier-hue: #b585ed; }
+
 .account-row.selected {
-  border-color: color-mix(in srgb, var(--accent) 44%, var(--line));
-  box-shadow: inset 2.5px 0 0 var(--accent);
+  border-color: color-mix(in srgb, var(--tier-hue) 68%, var(--line));
+  box-shadow: inset 2.5px 0 0 var(--tier-hue);
 }
 
 .account-head {
@@ -1094,6 +1254,7 @@ button.subtle:hover:not(:disabled) {
 }
 
 .account-name {
+  color: color-mix(in srgb, var(--tier-hue) 33%, var(--text));
   font-weight: 600;
   font-size: 12px;
   overflow-wrap: anywhere;
@@ -1109,8 +1270,8 @@ button.subtle:hover:not(:disabled) {
   margin-top: 6px;
   padding: 6px 8px;
   border-radius: var(--radius-inset);
-  border: 1px solid var(--hairline);
-  background: var(--surface-inset);
+  border: 1px solid color-mix(in srgb, var(--tier-hue) 23%, var(--hairline));
+  background: color-mix(in srgb, var(--tier-hue) 8%, var(--surface));
 }
 
 .account-quota-meta {

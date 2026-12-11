@@ -6,7 +6,7 @@
 
 在 Antigravity 原来的会话中使用已授权 Gemini 账号，通过面板手动切换推理通道。
 
-当前版本为 `v1.4.2`，包含持久会话映射、增量续接和两层请求诊断。已在 macOS 的 Antigravity 2.39.0 上验证接管，并在 Windows 11 的 Antigravity 2.39.0 上验证 Sidecar 启动。Windows 对话和只读工具调用仍待实测。插件使用本地 Sidecar 接口，宿主更新后需要重新验证兼容性。
+当前版本为 `v1.4.3`，包含持久会话映射、增量续接和两层请求诊断。已在 macOS 的 Antigravity 2.39.0 上验证接管，并在 Windows 11 的 Antigravity 2.39.0 上验证 Sidecar 启动。Windows 对话和只读工具调用仍待实测。插件使用本地 Sidecar 接口，宿主更新后需要重新验证兼容性。
 
 版本变化见 [更新记录](CHANGELOG.md)，实测范围见 [验证记录](docs/VALIDATION.md)。这是独立开发的兼容插件，与 Google 无隶属关系。
 

@@ -11,7 +11,6 @@ let activeTab = 'session';
 let loadEpoch = 0;
 let selectionExpanded = false;
 let lastRequestLogKey = '';
-let initializeTarget = null;
 const tabNames = ['session', 'accounts', 'logs'];
 const initialQuotaRequested = new Set();
 const refreshingAccounts = new Set();
@@ -122,7 +121,7 @@ function canQueueSync(mapping) {
 function renderEditor() {
   $('selection-form').hidden = !selectionExpanded;
   $('edit-selection').setAttribute('aria-expanded', String(selectionExpanded));
-  $('edit-selection').textContent = selectionExpanded ? '收起' : activeBinding() ? '编辑' : '配置';
+  $('edit-selection').textContent = selectionExpanded ? '收起' : activeBinding() ? '编辑配置' : '配置';
 }
 
 function renderRequestLog() {
@@ -142,7 +141,15 @@ function renderRequestLog() {
   container.replaceChildren();
   const number = new Intl.NumberFormat('en-US');
   const amount = (value, unit) => Number.isFinite(value) ? `${number.format(value)} ${unit}` : undefined;
-  const bytes = value => amount(value, 'B');
+  const compactNumber = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 });
+  function byteMeasure(value) {
+    if (!Number.isFinite(value)) return [];
+    const exact = amount(value, 'B');
+    if (value < 1024) return [exact];
+    const inMegabytes = value >= 1024 ** 2;
+    const size = value / (inMegabytes ? 1024 ** 2 : 1024);
+    return [`${compactNumber.format(size)} ${inMegabytes ? 'MB' : 'KB'}`, exact];
+  }
   const duration = value => value >= 1000 ? `${(value / 1000).toFixed(2)} s` : amount(value, 'ms');
   const completed = value => value === true ? '是' : value === false ? '否' : undefined;
   const lookup = (labels, code) => Object.hasOwn(labels, code) ? labels[code] : undefined;
@@ -174,10 +181,12 @@ function renderRequestLog() {
   }
   function metrics(fields) {
     const list = textNode('dl', 'request-metrics');
-    for (const [label, value] of fields) {
+    for (const [label, value, tooltip] of fields) {
       if (value === undefined || value === null || value === '') continue;
       const row = document.createElement('div');
-      row.append(textNode('dt', '', label), textNode('dd', '', value));
+      const reading = textNode('dd', '', value);
+      if (tooltip) reading.title = tooltip;
+      row.append(textNode('dt', '', label), reading);
       list.append(row);
     }
     return list;
@@ -192,12 +201,16 @@ function renderRequestLog() {
       : record.mode === 'continued' && record.reason === 'account_catch_up' ? '增量追平'
       : lookup(modes, record.mode) || (record.providerAttempts === 0 && record.status !== 'running' ? '未发送' : '');
     const [status, tone] = lookup(statuses, record.status) ?? ['未知', ''];
+    detail.dataset.tone = tone || 'neutral';
     const title = textNode('span', 'request-title');
     title.append(textNode('span', 'request-number', `#${record.sequence}`), textNode('strong', `request-${tone}`, status));
     if (mode) title.append(textNode('span', 'request-mode', mode));
     const measures = textNode('span', 'request-measures');
-    for (const value of [bytes(record.sentPromptBytes), duration(record.totalMs)]) {
-      if (value) measures.append(textNode('span', '', value));
+    for (const [value, tooltip] of [byteMeasure(record.sentPromptBytes), [duration(record.totalMs)]]) {
+      if (!value) continue;
+      const reading = textNode('span', '', value);
+      if (tooltip) reading.title = tooltip;
+      measures.append(reading);
     }
     summary.append(title, measures);
 
@@ -227,18 +240,18 @@ function renderRequestLog() {
 
     const groups = [
       ['传输与响应', [
-        ['宿主入站', bytes(record.hostBytes)], ['全量文本对照', bytes(record.fullPromptBytes)],
-        ['实际出站载荷', bytes(record.actualWireBytes)], ['首个响应头', amount(record.firstResponseMs, 'ms')],
-        ['响应文本', bytes(record.responseBytes)], ['模型完成', completed(record.modelCompleted)],
+        ['宿主入站', ...byteMeasure(record.hostBytes)], ['全量文本对照', ...byteMeasure(record.fullPromptBytes)],
+        ['实际出站载荷', ...byteMeasure(record.actualWireBytes)], ['首个响应头', duration(record.firstResponseMs)],
+        ['响应文本', ...byteMeasure(record.responseBytes)], ['模型完成', completed(record.modelCompleted)],
         ['响应流结束', completed(record.wireEnded)], ['宿主交付', lookup(deliveries, record.delivery)],
-        ['同步提示文本', bytes(record.contextSyncPromptBytes)], ['检查提示文本', bytes(record.contextCheckPromptBytes)],
+        ['同步提示文本', ...byteMeasure(record.contextSyncPromptBytes)], ['检查提示文本', ...byteMeasure(record.contextCheckPromptBytes)],
       ]],
       ['上下文', [
         ['历史消息', record.expectedHistoryMessages == null ? amount(record.historyMessages, '条') : undefined],
         ['已确认前缀 / 入站消息', Number.isFinite(record.expectedHistoryMessages) && Number.isFinite(record.historyMessages)
           ? `${number.format(record.expectedHistoryMessages)} / ${number.format(record.historyMessages)}` : undefined],
         ['本次附件', record.newImages > 0 ? amount(record.newImages, '项') : undefined],
-        ['附件原始大小', record.uploadedImageBytes > 0 ? bytes(record.uploadedImageBytes) : undefined],
+        ['附件原始大小', ...(record.uploadedImageBytes > 0 ? byteMeasure(record.uploadedImageBytes) : [])],
         ['Gemini 会话', record.remoteConversationId], ['同步版本', record.syncVersion > 0 ? `v${record.syncVersion}` : undefined],
         ['方式原因', ['matched_history', 'first_request'].includes(record.reason) ? undefined : lookup(reasons, record.reason)],
       ]],
@@ -265,10 +278,7 @@ function renderRequestLog() {
     detail.append(summary, expanded);
     container.append(detail);
   }
-  if (!records.length) {
-    const empty = document.createElement('p'); empty.className = 'hint'; empty.textContent = '尚无逐次记录；下一次请求会自动显示测量结果。';
-    container.append(empty);
-  }
+
 }
 
 function renderMapping() {
@@ -551,6 +561,12 @@ function renderState() {
     $('activity').textContent = '开启并保存配置后，在 Antigravity 任意会话发送消息即可生效。';
   }
 
+  const hasRecords = Boolean(state.requestLog?.length);
+  const hasActivity = Boolean(requesting || state.lastError || state.lastReply || currentMapping()?.initializePending || currentMapping()?.catchUpPending);
+  $('activity-origin').hidden = !hasActivity;
+  $('activity').hidden = !hasActivity;
+  $('request-log').hidden = !hasRecords;
+  $('request-empty').hidden = hasRecords || requesting;
   renderBanners();
   renderMapping();
   renderRequestLog();
@@ -854,28 +870,6 @@ $('retry').onclick = () => {
   return action(() => api('/api/retry', { ...(conversationId ? { conversationId } : {}) }), '已允许重试，请在原聊天框继续发送消息。');
 };
 $('cancel').onclick = () => action(() => api('/api/cancel', { ...(conversationId ? { conversationId } : {}) }), '已请求取消当前回合。');
-$('reset-mapping').onclick = () => {
-  if (!canResetMapping()) return;
-  const { accountId, conversationId, model, thinking, geminiConversationId } = currentMapping();
-  return action(async () => {
-    try {
-      await api('/api/mapping/reset', { accountId, conversationId, model, thinking, geminiConversationId });
-    } catch (error) {
-      await load();
-      throw error;
-    }
-  }, '已取消当前映射，下次发送时新建 Gemini 会话并完整初始化。');
-};
-$('sync-context').onclick = () => {
-  const mapping = currentMapping();
-  if (!canResetMapping() || !canQueueSync(mapping) || mapping.initializePending) return;
-  const { accountId, conversationId, model, thinking, geminiConversationId } = mapping;
-  return action(async () => {
-    try {
-      await api('/api/mapping/sync', { accountId, conversationId, model, thinking, geminiConversationId });
-    } catch (error) { await load(); throw error; }
-  }, '已安排增量追平。下次发送时核对已确认历史，再补发缺少的部分。');
-};
 $('check-context').onclick = () => {
   const mapping = currentMapping();
   if (!canResetMapping() || !mapping?.canCheckContext) return;
@@ -888,30 +882,40 @@ $('check-context').onclick = () => {
       ? '远端已确认旧快照。此次仅核对旧回执，同步进度和已安排的操作保持原样。'
       : '原 Gemini 会话已通过续接检查。这条旧映射没有回执，历史内容未核对。');
 };
-$('initialize-context').onclick = () => {
-  const mapping = currentMapping();
-  if (!canResetMapping() || mapping.initializePending) return;
-  const { accountId, conversationId, model, thinking, geminiConversationId } = mapping;
-  initializeTarget = { accountId, conversationId, model, thinking, geminiConversationId };
-  $('initialize-context-dialog').showModal();
-};
-$('cancel-initialize-context').onclick = () => {
-  initializeTarget = null;
-  $('initialize-context-dialog').close();
-};
-$('initialize-context-dialog').addEventListener('cancel', () => { initializeTarget = null; });
-$('confirm-initialize-context').onclick = () => {
-  const mapping = currentMapping(), target = initializeTarget;
-  initializeTarget = null;
-  $('initialize-context-dialog').close();
-  if (!target || !canResetMapping() || mapping.initializePending
-    || Object.keys(target).some(key => target[key] !== mapping[key])) {
-    if (target) notice(humanError('MAPPING_CHANGED'), true);
-    return;
-  }
-  return action(() => api('/api/mapping/initialize', { ...target, confirmed: true }),
-    '已安排全量同步。下次发送时会新建 Gemini 会话并完整同步最新上下文。');
-};
+function bindMappingConfirmation(id, allowed, submit, message) {
+  const dialog = $(`${id}-dialog`);
+  let target = null;
+  $(id).onclick = () => {
+    const mapping = currentMapping();
+    if (!canResetMapping() || !allowed(mapping)) return;
+    const { accountId, conversationId, model, thinking, geminiConversationId } = mapping;
+    target = { accountId, conversationId, model, thinking, geminiConversationId };
+    dialog.showModal();
+  };
+  $(`cancel-${id}`).onclick = () => { target = null; dialog.close(); };
+  dialog.addEventListener('cancel', () => { target = null; });
+  $(`confirm-${id}`).onclick = () => {
+    const snapshot = target, mapping = currentMapping();
+    target = null;
+    dialog.close();
+    if (!snapshot) return;
+    if (!canResetMapping() || !allowed(mapping) || Object.keys(snapshot).some(key => snapshot[key] !== mapping[key])) {
+      notice(humanError('MAPPING_CHANGED'), true);
+      return;
+    }
+    return action(async () => {
+      try { await submit(snapshot); } catch (error) { await load(); throw error; }
+    }, message);
+  };
+}
+bindMappingConfirmation('sync-context', mapping => canQueueSync(mapping) && !mapping.initializePending,
+  snapshot => api('/api/mapping/sync', snapshot),
+  '已安排增量追平。下次发送时核对已确认历史，再补发缺少的部分。');
+bindMappingConfirmation('reset-mapping', () => true, snapshot => api('/api/mapping/reset', snapshot),
+  '已取消当前映射，下次发送时新建 Gemini 会话并完整初始化。');
+bindMappingConfirmation('initialize-context', mapping => !mapping.initializePending,
+  snapshot => api('/api/mapping/initialize', { ...snapshot, confirmed: true }),
+  '已安排全量同步。下次发送时会新建 Gemini 会话并完整同步最新上下文。');
 $('add-account').onclick = () => openLogin();
 
 function clearLoginUi() {

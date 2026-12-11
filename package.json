@@ -1,6 +1,6 @@
 {
   "name": "gemini-bridge-for-antigravity",
-  "version": "1.4.2",
+  "version": "1.4.3",
   "private": true,
   "type": "module",
   "description": "Gemini consumer account bridge for native Antigravity conversations.",
