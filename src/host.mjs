@@ -175,11 +175,25 @@ async function parentCommand(parentPid, platform, runCommand) {
   if (platform === 'win32') {
     const powershell = path.win32.join(process.env.SystemRoot || 'C:\\Windows',
       'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-    const query = `(Get-CimInstance -ClassName Win32_Process -Filter 'ProcessId = ${parentPid}' -ErrorAction Stop).CommandLine`;
-    const { stdout } = await runCommand(powershell,
-      ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', query],
-      { ...options, windowsHide: true, timeout: 10000 });
-    return stdout;
+    const visited = new Set();
+    let pid = parentPid;
+    // agy-node.cmd can appear between the Sidecar and its owning language server.
+    // Follow only the actual chain through known command wrappers.
+    for (let depth = 0; depth < 4; depth++) {
+      if (!Number.isSafeInteger(pid) || pid < 1 || visited.has(pid)) break;
+      visited.add(pid);
+      const query = `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-CimInstance -ClassName Win32_Process -Filter 'ProcessId = ${pid}' -ErrorAction Stop | Select-Object Name,ParentProcessId,CommandLine | ConvertTo-Json -Compress`;
+      const { stdout } = await runCommand(powershell,
+        ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', query],
+        { ...options, windowsHide: true, timeout: 5000 });
+      const processInfo = JSON.parse(stdout.trim());
+      const name = processInfo?.Name;
+      if (typeof name !== 'string') break;
+      if (/^language_server(?:_windows_(?:x64|arm64))?\.exe$/i.test(name)) return processInfo.CommandLine;
+      if (name.toLowerCase() !== 'cmd.exe') break;
+      pid = processInfo.ParentProcessId;
+    }
+    throw Error();
   }
   const { stdout } = await runCommand('ps', ['-p', String(parentPid), '-o', 'command='], options);
   return stdout;

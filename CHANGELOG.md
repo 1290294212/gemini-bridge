@@ -1,5 +1,10 @@
 # 更新记录
 
+## v1.3.3-rc.2
+
+- Windows 端点识别可沿 `cmd.exe` 包装层找到 Antigravity 语言服务器，继续校验 Google 服务地址。
+- 手动安装说明增加退出 App、复制完整目录后再重开的步骤。
+
 ## v1.3.3-rc.1
 
 - 合并 Windows 启动修复。宿主地址查询在 Windows 使用系统自带 PowerShell。

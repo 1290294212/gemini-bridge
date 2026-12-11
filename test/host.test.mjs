@@ -37,26 +37,55 @@ async function fixture(t, options={}) {
   const envelope=cid=>({request:{contents:[{role:'user',parts:[{text:'hello'}]}],labels:{cascade_id:cid,last_execution_id:'unreliable'},sessionId:'not-a-conversation'},model:'native'});
   return {host,dataDir,statuses,routes,calls,cancelCalls,list,accounts,rpc,select,post,envelope};
 }
-test('Windows discovers the native endpoint using the parent PID and Windows PowerShell', async () => {
+test('Windows follows the cmd wrapper to the Antigravity language server', async () => {
+  const pids = [];
   const endpoint = await discoverNativeUrl({
     platform: 'win32',
     parentPid: 4321,
     runCommand: async (file, args, options) => {
       assert.equal(path.win32.basename(file).toLowerCase(), 'powershell.exe');
       assert.ok(args.includes('-NoProfile'));
-      assert.match(args.at(-1), /Get-CimInstance -ClassName Win32_Process -Filter 'ProcessId = 4321'/);
+      const pid = Number(args.at(-1).match(/Get-CimInstance -ClassName Win32_Process -Filter 'ProcessId = (\d+)'/)?.[1]);
+      pids.push(pid);
       assert.equal(options.windowsHide, true);
-      return { stdout: `"C:\\Program Files\\Antigravity\\language_server.exe" "--cloud_code_endpoint=${nativeUrl}"\r\n` };
+      const row = pid === 4321
+        ? { Name: 'cmd.exe', ParentProcessId: 1234, CommandLine: 'cmd.exe /c agy-node.cmd' }
+        : { Name: 'language_server.exe', ParentProcessId: 12,
+          CommandLine: `"C:\\Program Files\\Antigravity\\language_server.exe" "--cloud_code_endpoint=${nativeUrl}"` };
+      return { stdout: JSON.stringify(row) + '\r\n' };
     },
   });
   assert.equal(endpoint, nativeUrl);
+  assert.deepEqual(pids, [4321, 1234]);
+});
+
+test('Windows ignores endpoint arguments on unrelated ancestors and stops on wrapper loops', async () => {
+  for (const Name of ['other.exe', 'cmd.exe']) {
+    let queries = 0;
+    await assert.rejects(discoverNativeUrl({ platform: 'win32', parentPid: 42, runCommand: async () => {
+      queries++;
+      return { stdout: JSON.stringify({ Name, ParentProcessId: 42, CommandLine: `host --cloud_code_endpoint=${nativeUrl}` }) };
+    } }), { code: 'NATIVE_ENDPOINT_UNAVAILABLE' });
+    assert.equal(queries, 1);
+  }
 });
 
 test('discovers the endpoint from a real process on the current operating system', async t => {
-  const child = spawn(process.execPath, ['-e', 'process.stdout.write("ready"); setInterval(() => {}, 1000)',
+  let executable = process.execPath;
+  let directory;
+  if (process.platform === 'win32') {
+    directory = await fs.mkdtemp(path.join(os.tmpdir(), 'bridge-process-'));
+    executable = path.join(directory, 'language_server.exe');
+    await fs.copyFile(process.execPath, executable);
+  }
+  const child = spawn(executable, ['-e', 'process.stdout.write("ready"); setInterval(() => {}, 1000)',
     '--', `--cloud_code_endpoint=${nativeUrl}`], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
   const exit = once(child, 'exit');
-  t.after(async () => { if (child.exitCode === null && child.signalCode === null) child.kill(); await exit; });
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await exit;
+    if (directory) await fs.rm(directory, { recursive: true, force: true, maxRetries: 5 });
+  });
   await once(child.stdout, 'data');
   assert.equal(await discoverNativeUrl({ parentPid: child.pid }), nativeUrl);
 });
@@ -73,7 +102,8 @@ test('native endpoint discovery retains Unix lookup and rejects missing or forei
   for (const stdout of ['', 'host --cloud_code_endpoint=https://example.com',
     `host "--cloud_code_endpoint=${nativeUrl}"suffix`]) {
     await assert.rejects(discoverNativeUrl({ parentPid: 42, platform: 'win32',
-      runCommand: async () => ({ stdout }) }), { code: 'NATIVE_ENDPOINT_UNAVAILABLE' });
+      runCommand: async () => ({ stdout: JSON.stringify({ Name: 'language_server.exe', ParentProcessId: 12,
+        CommandLine: stdout }) }) }), { code: 'NATIVE_ENDPOINT_UNAVAILABLE' });
   }
   await assert.rejects(discoverNativeUrl({ platform: 'win32', parentPid: '42 OR 1=1',
     runCommand: async () => assert.fail('invalid PID must not be interpolated') }),

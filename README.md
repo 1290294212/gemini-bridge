@@ -6,7 +6,7 @@
 
 在 Antigravity 原来的会话中使用已授权 Gemini 账号，通过面板手动切换推理通道。
 
-当前验证版为 `v1.3.3-rc.1`，包含持久会话映射、增量续接和请求日志。当前验证目标为 macOS 上的官方 Antigravity 2.39.0。插件使用本地 Sidecar 接口，宿主更新后需要重新验证兼容性。
+当前验证版为 `v1.3.3-rc.2`，包含持久会话映射、增量续接和请求日志。当前验证目标为 macOS 上的官方 Antigravity 2.39.0。插件使用本地 Sidecar 接口，宿主更新后需要重新验证兼容性。
 
 版本变化见 [更新记录](CHANGELOG.md)，实测范围见 [验证记录](docs/VALIDATION.md)。这是独立开发的兼容插件，与 Google 无隶属关系。
 
@@ -35,6 +35,15 @@ agy plugin enable gemini-bridge-for-antigravity
 ```
 
 随后在 Antigravity 的插件管理界面启用 **Gemini Bridge for Antigravity** 的 Sidecar，并从会话的 Plugins 面板入口打开。启用 Sidecar 与开启 Gemini 模式是两个动作；模式启动时默认关闭。
+
+### 手动安装（无需命令）
+
+1. 如果正在升级，先关闭 Gemini 接管并确认回合空闲，然后完全退出 Antigravity App。
+2. 在全局插件目录之外解压 ZIP，确认 `gemini-bridge-for-antigravity` 文件夹内直接包含 `plugin.json`、`sidecars/`、`src/` 和 `vendor/`。
+3. 将完整文件夹放入全局插件目录。Windows 可在资源管理器地址栏输入 `%USERPROFILE%\.gemini\config\plugins`，macOS 可用 Finder 的「前往文件夹」打开 `~/.gemini/config/plugins/`。
+4. 等复制完成后再启动 Antigravity，从「插件 → 已安装」启用插件，再打开会话右侧的插件面板。
+
+如果在 App 运行时复制后遇到 `ERR_MODULE_NOT_FOUND` 或 `sidecar process failed: exit status 1`，请完全退出 App，确认安装目录中的文件已复制齐全，再重开。升级时请保留宿主的 `sidecar_data` 目录，其中保存了账号和会话映射。
 
 这是原生 Sidecar 插件，使用本地目录或 GitHub 插件分发方式；不能当作 VS Code 的 VSIX 安装。当前宿主的 Marketplace 插件包不分发 Sidecar。
 
