@@ -4,6 +4,12 @@
 
 以下记录描述本机观察到的结果，不代表所有账号、平台、模型和插件组合均已验证。
 
+## v1.3.3：Windows 启动兼容
+
+- Issue #1 的 Windows 11 x64 / Antigravity 2.39.0 用户确认，安装 rc.2 并重启后，Sidecar 正常启动和监听。正式版沿用 rc.2 的运行时代码。
+- Windows、macOS 和 Linux 持续集成覆盖宿主进程发现、Windows 路径与 CRLF 工具参数、会话存储及打包。
+- 该用户尚未完成真实 Gemini 对话与只读文件测试，原 `INVALID_TOOL_JSON` 反馈尚未实机复测。
+
 ## v1.3.2：上下文回执与中断恢复
 
 - 使用合成历史在真实 Gemini Neon 上完成首次回执保存，随后主动中断任务并重新加载磁盘检查点。
@@ -102,7 +108,7 @@
 ## 尚未完整验证
 
 - Antigravity 原生额度真正耗尽后，已验证同一旧会话的只读接力，但尚未完成整个长任务；原生输入框受额度限制时仍缺少面板发送兜底，部分宿主辅助请求也可能依赖原生额度。
-- Windows、Linux、全部候选模型、全部第三方 MCP、含点号的工具名称、子代理自动绑定及全部附件类型。
+- Windows 与 Linux 的实际会话接管、全部候选模型、全部第三方 MCP、含点号的工具名称、子代理自动绑定及全部附件类型。
 - 超长会话、宿主历史压缩后的语义完整性，以及宿主或 Google 服务更新后的兼容性。
 - 其他项目规则和任意文本组合的覆盖；已观察到的文本拼写兼容问题，其上游内部原因尚未确定。
 
@@ -120,7 +126,7 @@ node scripts/package.mjs ./releases
 已安装官方 CLI 时可严格检查运行包：
 
 ```sh
-agy plugin validate ./releases/gemini-bridge-for-antigravity-1.3.2.zip --strict
+agy plugin validate ./releases/gemini-bridge-for-antigravity-1.3.3.zip --strict
 ```
 
 真实调用验证需要使用本人授权账号。不要把账号文件、授权回调、完整项目请求或原始调试数据提交到仓库或 Issue。

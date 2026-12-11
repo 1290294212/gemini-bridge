@@ -1,5 +1,12 @@
 # 更新记录
 
+## v1.3.3
+
+- 修复 Windows 下经 `cmd.exe` 启动 Sidecar 时无法定位宿主服务地址的问题。Windows 11 用户已确认重启后 Sidecar 启动成功。
+- 兼容 JSON 代码块外层的 CRLF 换行。格式失败和后续 409 会附带具体解析原因。
+- 增加无需命令的安装说明，以及 Windows、macOS、Linux 的持续集成回归与打包。
+- Windows 桌面端的 Gemini 对话和只读工具调用仍待实测。
+
 ## v1.3.3-rc.2
 
 - Windows 端点识别可沿 `cmd.exe` 包装层找到 Antigravity 语言服务器，继续校验 Google 服务地址。

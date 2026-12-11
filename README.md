@@ -6,7 +6,7 @@
 
 在 Antigravity 原来的会话中使用已授权 Gemini 账号，通过面板手动切换推理通道。
 
-当前验证版为 `v1.3.3-rc.2`，包含持久会话映射、增量续接和请求日志。当前验证目标为 macOS 上的官方 Antigravity 2.39.0。插件使用本地 Sidecar 接口，宿主更新后需要重新验证兼容性。
+当前版本为 `v1.3.3`，包含持久会话映射、增量续接和请求日志。已在 macOS 的 Antigravity 2.39.0 上验证接管，并在 Windows 11 的 Antigravity 2.39.0 上验证 Sidecar 启动。Windows 对话和只读工具调用仍待实测。插件使用本地 Sidecar 接口，宿主更新后需要重新验证兼容性。
 
 版本变化见 [更新记录](CHANGELOG.md)，实测范围见 [验证记录](docs/VALIDATION.md)。这是独立开发的兼容插件，与 Google 无隶属关系。
 
@@ -47,7 +47,7 @@ agy plugin enable gemini-bridge-for-antigravity
 
 这是原生 Sidecar 插件，使用本地目录或 GitHub 插件分发方式；不能当作 VS Code 的 VSIX 安装。当前宿主的 Marketplace 插件包不分发 Sidecar。
 
-当前官方 App 会使用自身附带的 Node 运行插件，不要求另行安装 Node。源码开发和打包需要 Node 22 以上；打包脚本需要 `zip`，包检查使用 `unzip`。
+当前官方 App 会使用自身附带的 Node 运行插件，不要求另行安装 Node。源码开发和打包需要 Node 22 以上。Windows 使用系统自带的 `tar.exe`，macOS 和 Linux 使用 `zip` 与 `unzip`。
 
 也可以从源码安装：
 
@@ -121,7 +121,7 @@ v1.3.0 按“本机账号 + Antigravity 会话 ID”保存映射。第一次建�
 
 OAuth 仅请求基础身份与 Gemini/Assistant/客户端连接的已列明权限，不请求 Drive、Calendar 等额外权限。此适配使用兼容的公开桌面 OAuth 客户端，不是 Google 官方发布的插件；Google 账号中可以查看和撤销该授权。
 
-凭据保存在宿主为插件提供的本机数据目录，采用目录 `0700`、文件 `0600` 的权限保护。当前版本**没有接入 Keychain，也没有加密凭据文件**。Windows 的 ACL 不由插件管理；Windows 尚不在本轮实测范围。
+凭据保存在宿主为插件提供的本机数据目录，采用目录 `0700`、文件 `0600` 的权限保护。当前版本**没有接入 Keychain，也没有加密凭据文件**。Windows 由宿主数据目录的 ACL 提供文件访问保护，插件不管理 Windows ACL。
 
 不要分享插件数据目录、授权回调地址或凭据文件。安装包和源代码包不包含任何用户账号或令牌。
 
