@@ -10,7 +10,7 @@ async function fixture(t) {
   await fs.writeFile(path.join(staticDir,'index.html'),'<!doctype html><script src="/preload.js"></script>');
   await fs.writeFile(path.join(staticDir,'app.js'),'void 0;');await fs.writeFile(path.join(staticDir,'style.css'),'body{}');
   const preloadPath=path.join(staticDir,'official-preload.js');await fs.writeFile(preloadPath,'window.sidecar={fetch:fetch};');
-  const calls=[];const host={};for(const method of ['resetMapping','state','mode','select','setDefault','retry','cancel','startLogin','loginStatus','completeLogin','cancelLogin','rename','remove','quota'])host[method]=async body=>{calls.push({method,body});return {ok:true};};
+  const calls=[];const host={};for(const method of ['syncContext','resetMapping','state','mode','select','setDefault','retry','cancel','startLogin','loginStatus','completeLogin','cancelLogin','rename','remove','quota'])host[method]=async body=>{calls.push({method,body});return {ok:true};};
   const admin=await createAdmin({host,token:'TOKEN_SECRET',staticDir,preloadPath});
   t.after(async()=>{await admin.close();await fs.rm(staticDir,{recursive:true,force:true});});
   const post=(route='/api/state',body={conversationId:C},headers={})=>fetch(admin.url+route,{method:'POST',headers:{'content-type':'application/json','x-sidecar-token':'TOKEN_SECRET',...headers},body:JSON.stringify(body)});
@@ -86,4 +86,13 @@ test('mapping reset uses the authenticated exact POST route and passes the snaps
   assert.equal((await fetch(f.admin.url + '/api/mapping/reset')).status, 405);
   assert.equal((await f.post('/api/mapping/reset', snapshot)).status, 200);
   assert.deepEqual(f.calls.at(-1), { method: 'resetMapping', body: snapshot });
+});
+
+test('mapping sync uses the authenticated exact POST route and queues only the supplied snapshot', async t => {
+  const f = await fixture(t), snapshot = { accountId: 'a', conversationId: C, model: 'gemini-neon',
+    thinking: 2, geminiConversationId: 'remote-one' };
+  assert.equal((await f.post('/api/mapping/sync', snapshot, { 'x-sidecar-token': '' })).status, 401);
+  assert.equal((await fetch(f.admin.url + '/api/mapping/sync')).status, 405);
+  assert.equal((await f.post('/api/mapping/sync', snapshot)).status, 200);
+  assert.deepEqual(f.calls.at(-1), { method: 'syncContext', body: snapshot });
 });

@@ -6,7 +6,7 @@ import { timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { fault, json, publicError, readJson } from './host.mjs';
 const ROUTES = new Map([
-  ['/api/mapping/reset', 'resetMapping'], ['/api/state', 'state'], ['/api/mode', 'mode'], ['/api/select', 'select'],
+  ['/api/mapping/sync', 'syncContext'], ['/api/mapping/reset', 'resetMapping'], ['/api/state', 'state'], ['/api/mode', 'mode'], ['/api/select', 'select'],
   ['/api/default', 'setDefault'], ['/api/retry', 'retry'], ['/api/cancel', 'cancel'],
   ['/api/account/login', 'startLogin'], ['/api/account/login-status', 'loginStatus'],
   ['/api/account/callback', 'completeLogin'], ['/api/account/cancel-login', 'cancelLogin'],

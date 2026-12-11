@@ -10,7 +10,7 @@ const defaultRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '
 const distributionName = 'gemini-bridge-for-antigravity';
 const runtimeRoots = ['plugin.json', 'sidecars', 'src', 'vendor', 'panel', 'assets', 'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md'];
 const sourceExtras = ['test', 'scripts/package.mjs', 'scripts/vendor.mjs', 'scripts/install.mjs', 'package.json',
-  '.gitignore', '.gitattributes', 'CHANGELOG.md', 'docs/VALIDATION.md'];
+  '.gitignore', '.gitattributes', 'CHANGELOG.md', 'docs/VALIDATION.md', 'docs/STYLE_HANDOFF.md'];
 const sensitive = /(?:\b(?:ya29\.[A-Za-z0-9_-]{20,}|1\/\/[0-9A-Za-z_-]{30,})|\b(?:access_token|refresh_token|accessToken|refreshToken)\s*[:=]\s*['"][A-Za-z0-9_-]{8,}['"]|\/Users\/[^/\s"']+\/(?:Documents\/Codex|\.gemini\/)|\/var\/folders\/)/;
 
 async function filesUnder(root, name, { optional = false } = {}) {

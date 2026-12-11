@@ -13,6 +13,8 @@ const C1='11111111-1111-4111-8111-111111111111', C2='22222222-2222-4222-8222-222
 const A='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', B='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 const nativeUrl='https://daily-cloudcode-pa.googleapis.com';
 const model='gemini-neon';
+const emptyProgress = { syncVersion: 0, initializedAt: null, lastSyncedAt: null, lastIncrementalAt: null,
+  syncedMessageCount: 0, syncPending: false };
 async function fixture(t, options={}) {
   const dataDir=await fs.mkdtemp(path.join(os.tmpdir(),'bridge-host-'));
   const statuses=new Map([[C1,1],[C2,1]]), routes=[], calls=[], cancelCalls=[];
@@ -91,7 +93,7 @@ test('lifecycle changes preserve completed cursors and revoke pending tickets in
   await f.host.remove({ accountId: B });
   assert.deepEqual(revoked.at(-1), { accountId: B });
   await f.host.close();
-  assert.equal(revoked.at(-1), undefined);
+  assert.deepEqual(revoked.at(-1), {});
 });
 test('shutdown prevents an awaiting admission from starting a new provider turn', async t => {
   let pause = false, enter, release;
@@ -295,7 +297,8 @@ function mappingFixture() {
       assistant: { role: 'model', parts: [{ text: 'accepted' }] } });
   };
   return { store, query, seed, gemini: { getMapping: q => store.getMapping(q),
-    clearContinuations: q => store.invalidate(q), revokePendingContinuations: () => store.revokePending() } };
+    requestContextSync: q => store.markPending(q),
+    clearContinuations: (q, options) => store.invalidate(q, options), revokePendingContinuations: () => store.revokePending() } };
 }
 test('state mapping requires saved binding and current CID and reports only that exact safe cursor', async t => {
   const m = mappingFixture(), f = await fixture(t, { gemini: m.gemini });
@@ -464,7 +467,7 @@ test('mapping public projection fixes binding scope and omits private provider f
   await f.select();
   const mapping = (await f.host.state({ conversationId: C1 })).mapping;
   assert.deepEqual(mapping, { accountId: A, conversationId: C1, model, thinking: 2,
-    status: 'mapped', geminiConversationId: 'remote-one', turns: 3, expiresAt });
+    status: 'mapped', geminiConversationId: 'remote-one', turns: 3, expiresAt, ...emptyProgress });
   assert.ok(!JSON.stringify(mapping).includes('private'));
 });
 test('mapping public projection validates status remote ID turns and ISO expiry', async t => {
@@ -472,7 +475,7 @@ test('mapping public projection validates status remote ID turns and ISO expiry'
   const f = await fixture(t, { gemini: { getMapping: () => raw } });
   await f.select();
   const empty = { accountId: A, conversationId: C1, model, thinking: 2, status: 'unmapped',
-    geminiConversationId: null, turns: 0, expiresAt: null };
+    geminiConversationId: null, turns: 0, expiresAt: null, ...emptyProgress };
   for (const value of [null, { status: 'invalid', geminiConversationId: 'private' },
     { status: 'mapped', geminiConversationId: 'x'.repeat(257) },
     { status: 'mapped', geminiConversationId: '' }, { status: 'mapped', geminiConversationId: { private: true } },
@@ -489,4 +492,155 @@ test('mapping public projection validates status remote ID turns and ISO expiry'
     assert.deepEqual((await f.host.state({ conversationId: C1 })).mapping, { ...empty,
       status: 'mapped', geminiConversationId: 'remote-one', turns: 2 });
   }
+});
+
+test('sync queues only exact immutable mapping, idempotently and without generating or losing other scopes', async t => {
+  const m = mappingFixture(), f = await fixture(t, { gemini: m.gemini });
+  await f.select(); m.seed(); m.seed(m.query(C2), 'remote-two'); m.seed(m.query(C1, B), 'remote-b');
+  assert.equal(typeof f.host.syncContext, 'function');
+  const snapshot = { ...m.query(), geminiConversationId: 'remote-one' };
+  await assert.rejects(f.host.syncContext({ ...snapshot, geminiConversationId: 'stale' }), { code: 'MAPPING_CHANGED' });
+  await f.select(C1, B);
+  await assert.rejects(f.host.syncContext(snapshot), { code: 'MAPPING_SELECTION_CHANGED' });
+  await f.select();
+  const before = m.store.getMapping(m.query());
+  const first = await f.host.syncContext(snapshot), second = await f.host.syncContext(snapshot);
+  assert.equal(first.mapping.syncPending, true); assert.deepEqual(first.mapping, second.mapping);
+  assert.equal(first.mapping.geminiConversationId, before.geminiConversationId);
+  assert.equal(first.mapping.initializedAt, before.initializedAt); assert.equal(first.mapping.syncVersion, 1);
+  assert.equal(f.calls.length, 0); assert.equal(m.store.getMapping(m.query(C2)).syncPending, false);
+  assert.equal(m.store.getMapping(m.query(C1, B)).syncPending, false);
+  const stale = { ...snapshot, geminiConversationId: 'stale' }, syncing = f.host.syncContext(stale);
+  stale.geminiConversationId = 'remote-one';
+  await assert.rejects(syncing, { code: 'MAPPING_CHANGED' });
+});
+test('sync fails closed on malformed, missing, busy, unknown and not-fully-idle mapping snapshots', async t => {
+  const m = mappingFixture(), f = await fixture(t, { gemini: m.gemini });
+  await f.select(); const snapshot = { ...m.query(), geminiConversationId: 'remote-one' };
+  await assert.rejects(f.host.syncContext(snapshot), { code: 'MAPPING_NOT_FOUND' });
+  m.seed();
+  for (const change of [{ accountId: 'bad' }, { model: 'bad' }, { thinking: 3 }]) {
+    await assert.rejects(f.host.syncContext({ ...snapshot, ...change }), { code: 'INVALID_SELECTION' });
+  }
+  for (const change of [{ conversationId: 'bad' }, { geminiConversationId: '' }]) await assert.rejects(f.host.syncContext({ ...snapshot, ...change }));
+  f.statuses.set(C1, 2); await assert.rejects(f.host.syncContext(snapshot), { code: 'HOST_BUSY' });
+  f.statuses.delete(C1); await assert.rejects(f.host.syncContext(snapshot), { code: 'HOST_STATUS_UNKNOWN' });
+  f.statuses.set(C1, 1); f.list.find(s => s.conversationId === C1).notFullyIdle = true;
+  await assert.rejects(f.host.syncContext(snapshot), { code: 'HOST_BUSY' });
+  assert.equal(m.store.getMapping(m.query()).syncPending, false);
+});
+test('queued sync validates the selected binding after awaited account changes', async t => {
+  const m = mappingFixture(), f = await fixture(t, { gemini: m.gemini }); await f.select(); m.seed();
+  assert.equal(typeof f.host.syncContext, 'function');
+  let release, entered; const ready = new Promise(r => { entered = r; }), gate = new Promise(r => { release = r; });
+  f.accounts.getAccessToken = async () => { entered(); await gate; return 'fixture'; };
+  const selecting = f.select(C1, B); await ready;
+  const syncing = f.host.syncContext({ ...m.query(), geminiConversationId: 'remote-one' });
+  const rejected = assert.rejects(syncing, { code: 'MAPPING_SELECTION_CHANGED' });
+  release(); await selecting; await rejected; assert.equal(m.store.getMapping(m.query()).syncPending, false);
+});
+test('request state is scoped to the current actual active generation with immutable model and admission time', async t => {
+  let release, entered; const ready = new Promise(r => { entered = r; }), gate = new Promise(r => { release = r; });
+  let now = Date.parse('2026-12-11T00:00:00.000Z');
+  const f = await fixture(t, { host: { now: () => now }, gemini: { generate: async () => {
+    entered(); await gate; return { model, response: { candidates: [] } };
+  } } });
+  await f.select(); await f.host.mode({ enabled: true, conversationId: C1 });
+  const idle = { status: 'idle', startedAt: null, model: null };
+  assert.deepEqual((await f.host.state({ conversationId: C1 })).request, idle);
+  const request = f.post(f.envelope(C1)); await ready; now += 5000;
+  try {
+    assert.deepEqual((await f.host.state({ conversationId: C1 })).request,
+      { status: 'running', startedAt: '2026-12-11T00:00:00.000Z', model });
+    assert.deepEqual((await f.host.state({ conversationId: C2 })).request, idle);
+    assert.deepEqual((await f.host.state()).request, idle);
+    f.statuses.delete(C2);
+    assert.deepEqual((await f.host.state({ conversationId: C2 })).request, idle);
+    await assert.rejects(f.host.syncContext({ accountId: A, conversationId: C1, model, thinking: 2,
+      geminiConversationId: 'remote' }), { code: 'HOST_BUSY' });
+  } finally { release(); await request; }
+  assert.deepEqual((await f.host.state({ conversationId: C1 })).request, idle);
+});
+test('mapping statistics are explicitly projected and validated even after expiry', async t => {
+  let raw;
+  const f = await fixture(t, { gemini: { getMapping: () => raw } }); await f.select();
+  const at = '2026-12-11T00:00:00.000Z';
+  raw = { status: 'unmapped', syncVersion: 3, initializedAt: at, lastSyncedAt: at,
+    lastIncrementalAt: at, syncedMessageCount: 15, syncPending: true, privateStats: 'private-token' };
+  const mapping = (await f.host.state({ conversationId: C1 })).mapping;
+  assert.equal(mapping.status, 'unmapped'); assert.equal(mapping.syncVersion, 3); assert.equal(mapping.initializedAt, at);
+  assert.equal(mapping.lastSyncedAt, at); assert.equal(mapping.lastIncrementalAt, at);
+  assert.equal(mapping.syncedMessageCount, 15); assert.equal(mapping.syncPending, false);
+  assert.ok(!JSON.stringify(mapping).includes('private'));
+  raw = { status: 'mapped', geminiConversationId: 'remote', syncVersion: -1,
+    initializedAt: '2026-02-30T00:00:00.000Z', lastSyncedAt: { secret: 'private' },
+    lastIncrementalAt: '2026-12-11', syncedMessageCount: 1.5, syncPending: 'true' };
+  const invalid = (await f.host.state({ conversationId: C1 })).mapping;
+  assert.equal(invalid.syncVersion, 0); assert.equal(invalid.syncedMessageCount, 0); assert.equal(invalid.syncPending, false);
+  for (const key of ['initializedAt', 'lastSyncedAt', 'lastIncrementalAt']) assert.equal(invalid[key], null);
+});
+test('account reauthorization and removal purge safe progress while mapping cancellation retains it', async t => {
+  const m = mappingFixture(), f = await fixture(t, { gemini: m.gemini });
+  await f.select(); m.seed();
+  await f.host.resetMapping({ ...m.query(), geminiConversationId: 'remote-one' });
+  assert.equal(m.store.getMapping(m.query()).syncVersion, 1);
+  m.seed(); m.seed(m.query(C1, B), 'remote-b');
+  await f.host.startLogin({ replaceAccountId: A });
+  assert.equal(m.store.getMapping(m.query()).syncVersion, 0);
+  assert.equal(m.store.getMapping(m.query(C1, B)).syncVersion, 1);
+  await f.host.cancelLogin({ loginId: 'login' });
+  m.seed(); await f.host.remove({ accountId: A });
+  assert.equal(m.store.getMapping(m.query()).syncVersion, 0);
+  assert.equal(m.store.getMapping(m.query(C1, B)).syncVersion, 1);
+  await f.host.close(); assert.equal(m.store.getMapping(m.query(C1, B)).syncVersion, 0);
+});
+test('resynced reply mode and manual sync reason pass the safe session projection', async t => {
+  const f = await fixture(t, { gemini: { generate: async () => ({ model, response: { candidates: [] },
+    session: { mode: 'resynced', reason: 'manual_sync', reusable: true, fullBytes: 1500, wireBytes: 1700, private: 'secret' } }) } });
+  await f.select(); await f.host.mode({ enabled: true, conversationId: C1 }); await f.post(f.envelope(C1));
+  assert.deepEqual((await f.host.state({ conversationId: C1 })).lastReply.session,
+    { mode: 'resynced', reason: 'manual_sync', reusable: true, fullBytes: 1500, wireBytes: 1700 });
+});
+
+test('real host queues latest full sync to the same Gemini CID and subsequent requests return to delta', async t => {
+  let now = 100;
+  const turns = [], store = new ContinuationStore({ now: () => now });
+  const gemini = createGemini({ getAccessToken: async () => 'fixture', continuationStore: store,
+    provider: { async runTurn(accountId, request, delta, options) {
+      turns.push({ request, options });
+      return { model, resolvedModeCategory: 3, thinkingLevel: 2, attribution: 'Used 4 Neon High model',
+        content: JSON.stringify({ role: 'assistant', content: 'accepted answer' }), calls: [],
+        nativeEvidence: { wireEnded: true, modelCompleted: true, observedMode: 3, observedThinking: 2,
+          upstreamHttpStatus: 200, grpcStatus: 0 },
+        continuationHandle: { conversationId: options.continuation?.expectedConvId ?? 'remote-' + turns.length,
+          bytes: Buffer.from('synthetic-private-handle') } };
+    } } });
+  const f = await fixture(t, { gemini }); await f.select(); await f.host.mode({ enabled: true, conversationId: C1 });
+  const body = f.envelope(C1);
+  body.request.systemInstruction = { parts: [{ text: 'ORIGINAL COMPLETE RULES' }] };
+  const send = async () => {
+    const response = await f.post(body, 'generateContent'); assert.equal(response.status, 200);
+    const result = await response.json();
+    body.request.contents.push(result.response.candidates[0].content, { role: 'user', parts: [{ text: 'Latest task ' + turns.length }] });
+    return (await f.host.state({ conversationId: C1 })).mapping;
+  };
+  const first = await send(); assert.equal(first.syncVersion, 1); assert.equal(first.syncedMessageCount, 1);
+  now = 200; const incremental = await send();
+  assert.equal(incremental.syncVersion, 1); assert.equal(incremental.lastIncrementalAt, new Date(200).toISOString());
+  now = 300;
+  await f.host.syncContext(incremental); await f.host.syncContext(incremental); assert.equal(turns.length, 2);
+  body.request.systemInstruction.parts.push({ text: 'LATEST FULL RULES AT ACTUAL SEND' });
+  const synced = await send();
+  assert.equal(turns[2].options.continuation.expectedConvId, first.geminiConversationId);
+  assert.match(turns[2].options.wireMessages[0].content, /LATEST FULL RULES AT ACTUAL SEND/);
+  assert.equal(synced.syncVersion, 2); assert.equal(synced.initializedAt, new Date(300).toISOString());
+  assert.equal(synced.lastIncrementalAt, null); assert.equal(synced.syncedMessageCount, 5);
+  assert.equal(synced.syncPending, false);
+  assert.equal((await f.host.state({ conversationId: C1 })).lastReply.session.mode, 'resynced');
+  now = 400; const continued = await send();
+  assert.equal(turns[3].options.continuation.expectedConvId, first.geminiConversationId);
+  assert.match(turns[3].options.wireMessages[0].content, /HOST_CONTEXT_DELTA/);
+  assert.doesNotMatch(turns[3].options.wireMessages[0].content, /LATEST FULL RULES/);
+  assert.equal(continued.syncVersion, 2); assert.equal(continued.syncedMessageCount, 7);
+  assert.equal(continued.lastSyncedAt, new Date(400).toISOString());
 });

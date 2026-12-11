@@ -16,7 +16,7 @@
         <img class="mark" src="/logo.svg" alt="" width="26" height="26" aria-hidden="true">
         <div class="brand-title">
           <h1>Gemini Bridge for Antigravity</h1>
-          <span class="badge">v1.2.0</span>
+          <span class="badge">v1.3.0</span>
         </div>
       </div>
       <span id="session-id" class="session-pill" title="当前会话 ID"></span>
@@ -70,70 +70,26 @@
     </div>
 
     <div class="tabs" role="tablist" aria-label="功能分区">
-      <button id="tab-accounts" class="tab active" role="tab" aria-selected="true" aria-controls="panel-accounts" tabindex="0" type="button">
+      <button id="tab-session" class="tab active" role="tab" aria-selected="true" aria-controls="panel-session" tabindex="0" type="button">接管配置</button>
+      <button id="tab-accounts" class="tab" role="tab" aria-selected="false" aria-controls="panel-accounts" tabindex="-1" type="button">
         <span>账号与额度</span>
         <span id="accounts-count" class="count-pill">0</span>
         <span id="accounts-alert-dot" class="alert-dot" hidden aria-label="有账号需重新授权"></span>
       </button>
-      <button id="tab-session" class="tab" role="tab" aria-selected="false" aria-controls="panel-session" tabindex="-1" type="button">接管配置</button>
     </div>
 
-    <div class="session-summary" aria-label="当前会话状态">
-      <section class="card activity-card" aria-labelledby="activity-title">
+    <div id="panel-session" class="tab-panel takeover-sections" role="tabpanel" aria-labelledby="tab-session">
+      <section class="card configuration-card" aria-labelledby="selection-title">
         <div class="section-heading">
-          <h2 id="activity-title">最近响应</h2>
-          <span id="activity-origin" class="badge">尚无请求</span>
-        </div>
-        <p id="activity" class="muted">开启后，继续在 Antigravity 原聊天框发送消息。</p>
-      </section>
-
-      <section class="card mapping-card" aria-labelledby="mapping-title">
-        <div class="section-heading">
-          <h2 id="mapping-title">会话映射</h2>
-          <span id="mapping-status" class="badge" role="status">待建立</span>
-        </div>
-        <p id="mapping-account" class="mapping-account muted">尚未配置接管账号</p>
-        <dl class="mapping-details">
-          <div>
-            <dt>Antigravity 会话</dt>
-            <dd><code id="mapping-host-id">—</code></dd>
-          </div>
-          <div>
-            <dt>映射 Gemini 会话 ID</dt>
-            <dd><code id="mapping-id">—</code></dd>
-          </div>
-        </dl>
-        <p id="mapping-help" class="hint" aria-live="polite">下次发送时创建并完整初始化。</p>
-        <div class="mapping-actions">
-          <button id="reset-mapping" class="subtle" type="button" disabled>重新建立</button>
-        </div>
-      </section>
-    </div>
-
-    <div id="panel-accounts" class="tab-panel" role="tabpanel" aria-labelledby="tab-accounts">
-      <section class="card" aria-labelledby="accounts-title">
-        <div class="section-heading">
-          <h2 id="accounts-title">Gemini 账号与额度</h2>
-          <button id="add-account" class="subtle" type="button">＋ 添加账号</button>
-        </div>
-        <div id="accounts-list" class="accounts-list">
-          <p class="muted">尚未添加账号。</p>
-        </div>
-        <p class="hint">显示 Gemini 官方已用比例；窗口刷新不保证额度立即回满；刷新额度不会切换接管账号。</p>
-      </section>
-    </div>
-
-    <div id="panel-session" class="tab-panel" role="tabpanel" aria-labelledby="tab-session" hidden>
-      <section class="card" aria-labelledby="selection-title">
-        <div class="section-heading">
-          <h2 id="selection-title">全局接管配置</h2>
+          <h2 id="selection-title">账号配置</h2>
           <div class="badge-group">
             <span id="dirty-badge" class="badge badge-warn" hidden>未保存</span>
             <span id="binding-status" class="badge">尚未配置</span>
+            <button id="edit-selection" class="subtle" type="button" aria-expanded="false" aria-controls="selection-form">编辑</button>
           </div>
         </div>
         <p id="current-binding" class="binding-summary">选择要用于接管对话的 Gemini 账号、模型与思考档位。</p>
-        <form id="selection-form">
+        <form id="selection-form" class="selection-editor" hidden>
           <div class="field-head">
             <label for="execution-account">接管账号</label>
             <button id="go-add-account" class="link-btn" type="button" hidden>前往添加账号 →</button>
@@ -156,11 +112,63 @@
           </div>
           <div class="actions">
             <button id="apply-selection" class="primary" type="submit" disabled>保存配置</button>
+            <button id="cancel-selection" type="button">取消</button>
           </div>
         </form>
-        <p class="hint">保存并开启总开关后，后续所有新建与已有对话都将自动由 Gemini 接管。</p>
       </section>
 
+      <section class="card mapping-card" aria-labelledby="mapping-title">
+        <div class="section-heading">
+          <h2 id="mapping-title">会话映射</h2>
+          <div class="badge-group">
+            <span id="mapping-status" class="badge" role="status">待建立</span>
+            <button id="reset-mapping" class="subtle" type="button" disabled>取消映射</button>
+          </div>
+        </div>
+        <p id="mapping-account" class="mapping-account muted">尚未配置接管账号</p>
+        <dl class="mapping-details">
+          <div>
+            <dt>Antigravity 会话</dt>
+            <dd><code id="mapping-host-id">—</code></dd>
+          </div>
+          <div>
+            <dt>Gemini 会话</dt>
+            <dd><code id="mapping-id">—</code></dd>
+          </div>
+        </dl>
+        <div class="context-sync-heading">
+          <h3>上下文同步 <span id="mapping-version" class="badge">未初始化</span></h3>
+          <button id="sync-context" type="button" disabled>上下文同步</button>
+        </div>
+        <dl class="sync-details">
+          <div><dt>上次完整同步</dt><dd id="mapping-initialized">—</dd></div>
+          <div><dt>最后成功同步</dt><dd id="mapping-last-sync">—</dd></div>
+          <div><dt>最后增量</dt><dd id="mapping-last-incremental">—</dd></div>
+          <div><dt>同步进度</dt><dd id="mapping-progress">尚未同步</dd></div>
+        </dl>
+        <p id="mapping-help" class="hint" aria-live="polite">下次发送时创建并完整初始化。</p>
+      </section>
+
+      <section class="card request-card" aria-labelledby="activity-title" aria-live="polite">
+        <div class="section-heading">
+          <h2 id="activity-title">最近请求</h2>
+          <span class="request-state"><span id="request-spinner" class="request-spinner" aria-hidden="true" hidden></span><span id="activity-origin" class="badge">尚无请求</span></span>
+        </div>
+        <p id="activity" class="muted">开启后，继续在 Antigravity 原聊天框发送消息。</p>
+      </section>
+    </div>
+
+    <div id="panel-accounts" class="tab-panel" role="tabpanel" aria-labelledby="tab-accounts" hidden>
+      <section class="card" aria-labelledby="accounts-title">
+        <div class="section-heading">
+          <h2 id="accounts-title">Gemini 账号与额度</h2>
+          <button id="add-account" class="subtle" type="button">＋ 添加账号</button>
+        </div>
+        <div id="accounts-list" class="accounts-list">
+          <p class="muted">尚未添加账号。</p>
+        </div>
+        <p class="hint">显示 Gemini 官方已用比例；窗口刷新不保证额度立即回满；刷新额度不会切换接管账号。</p>
+      </section>
     </div>
 
     <footer>授权完成后可关闭浏览器。日常使用无需 Gemini 网页或 App。</footer>

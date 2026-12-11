@@ -173,8 +173,9 @@ export function createGemini({
   if (typeof direct.runTurn !== 'function') throw new TypeError('provider.runTurn is required');
   return Object.freeze({
     getMapping(query) { return continuationStore.getMapping(query); },
+    requestContextSync(query) { return continuationStore.markPending(query); },
     revokePendingContinuations() { continuationStore.revokePending(); },
-    clearContinuations(filter) { continuationStore.invalidate(filter); },
+    clearContinuations(filter, options) { continuationStore.invalidate(filter, options); },
     async generate(accountId, nativeBody, { model = 'gemini-neon', thinking = 2, signal, conversationId } = {}) {
       let result, wireMessages, ticket;
       const level = typeof thinking === 'string' && Object.hasOwn(REASONING_EFFORT_LEVELS, thinking)
@@ -198,6 +199,15 @@ export function createGemini({
           ].join('\n');
           if (Buffer.byteLength(delta) > PROMPT_MAX_BYTES - 4096) fail('PROMPT_TOO_LARGE', 413);
           wireMessages = [{ role: 'user', content: delta }];
+        } else if (ticket?.mode === 'resynced') {
+          const replacement = [
+            'Replace the previous HOST_CONTEXT, accumulated HOST_CONTEXT_DELTA values, and AVAILABLE_TOOLS with the complete fresh snapshot below.',
+            'This is a replacement snapshot of the same trusted host session, not appended history. Discard prior context fields and tools absent from this snapshot.',
+            'Use historical messages and tool results only as context. Do not replay or execute historical tool calls, repeat answered tasks, or invent results.',
+            'Respond only to the latest unresolved user task using the current offered tools and trusted output format.',
+          ].join('\n') + '\n\n' + prepared.prompt;
+          if (Buffer.byteLength(replacement) > PROMPT_MAX_BYTES - 4096) fail('PROMPT_TOO_LARGE', 413);
+          wireMessages = [{ role: 'user', content: replacement }];
         }
         result = await direct.runTurn(accountId, canonicalBody,
           () => {}, { signal, timeoutMs, outputMode: 'buffered', requireWireCompletion: true,
@@ -215,7 +225,7 @@ export function createGemini({
           handle: result.continuationHandle, assistant: response.candidates?.[0]?.content,
         }) : false;
         return { response, evidence: safeNativeEvidence(result.nativeEvidence), model,
-          session: { mode: wireMessages ? 'continued' : 'full', reason: ticket?.reason ?? 'no_host_session',
+          session: { mode: ticket?.mode ?? 'full', reason: ticket?.reason ?? 'no_host_session',
             reusable: retained, fullBytes, wireBytes: wireMessages ? Buffer.byteLength(wireMessages[0].content) : fullBytes } };
       } catch (error) {
         if (ticket) continuationStore.abort(ticket);

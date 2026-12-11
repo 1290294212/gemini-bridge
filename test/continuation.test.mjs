@@ -185,10 +185,11 @@ test('mapping lookup is exact, safe, read only and hides expired or exhausted cu
   const base = input(), query = { accountId: base.accountId, conversationId: base.conversationId,
     model: base.model, thinking: base.thinking };
   assert.equal(typeof store.getMapping, 'function');
-  assert.deepEqual(store.getMapping(query), { ...query, status: 'unmapped', geminiConversationId: null, turns: 0, expiresAt: null });
+  assert.deepEqual(store.getMapping(query), { ...query, status: 'unmapped', geminiConversationId: null, turns: 0, expiresAt: null, ...emptyProgress });
   const request = seed(store, base);
   const mapped = { ...query, status: 'mapped', geminiConversationId: 'remote-one', turns: 1,
-    expiresAt: new Date(10).toISOString() };
+    expiresAt: new Date(10).toISOString(), ...emptyProgress, syncVersion: 1,
+    initializedAt: new Date(0).toISOString(), lastSyncedAt: new Date(0).toISOString(), syncedMessageCount: 1 };
   assert.deepEqual(store.getMapping(query), mapped);
   now = 9; assert.deepEqual(store.getMapping(query), mapped);
   now = 10; assert.equal(store.getMapping(query).status, 'unmapped');
@@ -216,5 +217,173 @@ test('precise invalidation preserves other model/thinking cursors and pending re
   assert.equal(store.begin(next(completed)).mode, 'continued');
   const fresh = input('new'); store.begin(fresh);
   assert.deepEqual(store.getMapping(fresh), { accountId: fresh.accountId, conversationId: fresh.conversationId,
-    model: fresh.model, thinking: fresh.thinking, status: 'busy', geminiConversationId: null, turns: 0, expiresAt: null });
+    model: fresh.model, thinking: fresh.thinking, status: 'busy', geminiConversationId: null, turns: 0, expiresAt: null, ...emptyProgress });
+});
+
+const emptyProgress = { syncVersion: 0, initializedAt: null, lastSyncedAt: null,
+  lastIncrementalAt: null, syncedMessageCount: 0, syncPending: false };
+const progress = mapping => Object.fromEntries(Object.keys(emptyProgress).map(key => [key, mapping[key]]));
+test('manual sync queues idempotently without changing progress and replaces the exact accepted prefix', () => {
+  let now = 100;
+  const store = new ContinuationStore({ now: () => now }), base = input(), request = seed(store, base);
+  const query = { ...base, geminiConversationId: 'remote-one' };
+  const initial = { ...emptyProgress, syncVersion: 1, initializedAt: new Date(100).toISOString(),
+    lastSyncedAt: new Date(100).toISOString(), syncedMessageCount: 1 };
+  assert.deepEqual(progress(store.getMapping(base)), initial);
+  store.markPending(query); store.markPending(query);
+  assert.deepEqual(progress(store.getMapping(base)), { ...initial, syncPending: true });
+  request.hostContext.systemInstruction.parts[0].text = 'LATEST complete project rules';
+  now = 200;
+  const ticket = store.begin(request);
+  assert.equal(ticket.mode, 'resynced'); assert.equal(ticket.reason, 'manual_sync');
+  assert.equal(ticket.continuation.expectedConvId, 'remote-one');
+  assert.equal(ticket.continuation.bytes.toString(), 'opaque-private-session');
+  assert.equal(store.commit(ticket, { handle: handle(), assistant }), true);
+  assert.deepEqual(progress(store.getMapping(base)), { ...initial, syncVersion: 2, initializedAt: new Date(200).toISOString(),
+    lastSyncedAt: new Date(200).toISOString(), syncedMessageCount: 3 });
+  now = 300;
+  const delta = store.begin(next(request)); assert.equal(delta.mode, 'continued');
+  assert.deepEqual(delta.deltaContext.contents, next(request).hostContext.contents.slice(-1));
+  store.commit(delta, { handle: handle(), assistant });
+  assert.deepEqual(progress(store.getMapping(base)), { ...initial, syncVersion: 2, initializedAt: new Date(200).toISOString(),
+    lastSyncedAt: new Date(300).toISOString(), lastIncrementalAt: new Date(300).toISOString(), syncedMessageCount: 5 });
+});
+test('sync snapshots reject stale remote IDs, busy keys and expired cursors without affecting other scopes', () => {
+  let now = 0;
+  const store = new ContinuationStore({ now: () => now, idleTtlMs: 10 }), request = seed(store);
+  const other = { ...input(), thinking: 2 }; seed(store, other);
+  assert.throws(() => store.markPending({ ...input(), geminiConversationId: 'stale' }), { code: 'MAPPING_CHANGED' });
+  store.markPending({ ...input(), geminiConversationId: 'remote-one' });
+  assert.equal(store.getMapping(other).syncPending, false);
+  const ticket = store.begin(request);
+  assert.throws(() => store.markPending({ ...input(), geminiConversationId: 'remote-one' }), { code: 'CONTINUATION_BUSY' });
+  store.abort(ticket);
+  assert.equal(store.getMapping(input()).syncPending, false);
+  now = 10;
+  assert.throws(() => store.markPending({ ...other, geminiConversationId: 'remote-one' }), { code: 'MAPPING_NOT_FOUND' });
+  assert.equal(store.begin(next(other)).reason, 'expired');
+});
+test('expiry, failure, cancellation and invalidation retain only last successful safe progress', () => {
+  for (const invalidate of [(s, t) => s.abort(t), s => s.invalidate(input()), s => s.revokePending()]) {
+    let now = 0;
+    const store = new ContinuationStore({ now: () => now, idleTtlMs: 10 }), request = seed(store);
+    const before = progress(store.getMapping(input()));
+    store.markPending({ ...input(), geminiConversationId: 'remote-one' });
+    const ticket = store.begin(request); now = 1; invalidate(store, ticket);
+    assert.equal(store.commit(ticket, { handle: handle(), assistant }), false);
+    assert.equal(store.getMapping(input()).status, 'unmapped');
+    assert.deepEqual(progress(store.getMapping(input())), before);
+    const fresh = store.begin(request); now = 2; store.commit(fresh, { handle: handle('new-remote'), assistant });
+    assert.equal(store.getMapping(input()).syncVersion, 2);
+    assert.equal(store.getMapping(input()).initializedAt, new Date(2).toISOString());
+    now = 12;
+    assert.equal(store.getMapping(input()).status, 'unmapped');
+    assert.equal(store.getMapping(input()).lastSyncedAt, new Date(2).toISOString());
+    assert.equal(store.getMapping(input()).syncPending, false);
+    assert.ok(!JSON.stringify(store.getMapping(input())).includes('opaque'));
+  }
+});
+test('manual sync never reuses expired handles or image contexts, and stale commits cannot restore progress', () => {
+  for (const kind of ['expired', 'media', 'wrong-remote']) {
+    let now = 0;
+    const store = new ContinuationStore({ now: () => now, idleTtlMs: 10 }), request = seed(store);
+    store.markPending({ ...input(), geminiConversationId: 'remote-one' });
+    if (kind === 'expired') now = 10;
+    if (kind === 'media') request.hostContext.contents.at(-1).parts.push({ fileData: { mimeType: 'image/png', attachment: 1 } });
+    const ticket = store.begin(request);
+    if (kind === 'wrong-remote') {
+      assert.equal(store.commit(ticket, { handle: handle('wrong-remote'), assistant }), false);
+      assert.equal(store.getMapping(input()).syncVersion, 1);
+    } else {
+      assert.equal(ticket.mode, 'full'); assert.equal(ticket.reason, kind);
+      assert.equal(ticket.continuation, undefined);
+      store.abort(ticket);
+    }
+  }
+});
+test('safe progress survives cursor invalidation with its own bounded RAM capacity', () => {
+  const store = new ContinuationStore({ maxEntries: 2 });
+  for (const id of ['a', 'b', 'c']) { seed(store, input(id)); store.invalidate(input(id)); }
+  assert.deepEqual(progress(store.getMapping(input('a'))), emptyProgress);
+  for (const id of ['b', 'c']) assert.equal(store.getMapping(input(id)).syncVersion, 1);
+  store.clear();
+  assert.deepEqual(progress(store.getMapping(input('b'))), emptyProgress);
+});
+
+test('manual sync refuses edited, missing or branched accepted host history', () => {
+  for (const change of [r => { r.hostContext.contents[0].parts[0].text = 'edited'; },
+    r => { r.hostContext.contents[1].parts[0].text = 'changed answer'; },
+    r => { r.hostContext.contents.splice(1); }]) {
+    const store = new ContinuationStore(), request = seed(store);
+    store.markPending({ ...input(), geminiConversationId: 'remote-one' });
+    change(request);
+    const ticket = store.begin(request);
+    assert.equal(ticket.mode, 'full'); assert.equal(ticket.reason, 'history_changed');
+    assert.equal(ticket.continuation, undefined);
+  }
+});
+test('explicit progress purge removes only chosen scope and prevents revoked late commits', () => {
+  const store = new ContinuationStore(), request = seed(store); seed(store, input('other'));
+  const ticket = store.begin(request);
+  store.invalidate(input(), { forgetProgress: true });
+  assert.deepEqual(progress(store.getMapping(input())), emptyProgress);
+  assert.equal(store.getMapping(input('other')).syncVersion, 1);
+  assert.equal(store.commit(ticket, { handle: handle(), assistant }), false);
+  store.invalidate({}, { forgetProgress: true });
+  assert.deepEqual(progress(store.getMapping(input('other'))), emptyProgress);
+});
+
+test('bounded progress eviction preserves every still-live cursor version', () => {
+  const store = new ContinuationStore({ maxEntries: 2 }), live = seed(store, input('live'));
+  seed(store, input('retired')); store.invalidate(input('retired'));
+  seed(store, input('new'));
+  assert.equal(store.getMapping(input('live')).status, 'mapped');
+  assert.equal(store.getMapping(input('live')).syncVersion, 1);
+  assert.equal(store.getMapping(input('retired')).syncVersion, 0);
+  const ticket = store.begin(live); store.commit(ticket, { handle: handle(), assistant });
+  assert.equal(store.getMapping(input('live')).syncVersion, 1);
+});
+test('default RAM progress history is bounded to at most 64 safe scoped records', () => {
+  const store = new ContinuationStore();
+  for (let i = 0; i < 66; i++) { seed(store, input(String(i))); store.invalidate(input(String(i))); }
+  assert.deepEqual(progress(store.getMapping(input('0'))), emptyProgress);
+  assert.deepEqual(progress(store.getMapping(input('1'))), emptyProgress);
+  for (let i = 2; i < 66; i++) assert.equal(store.getMapping(input(String(i))).syncVersion, 1);
+});
+
+test('manual resync preserves the original remote conversation maximum age', () => {
+  let now = 0;
+  const store = new ContinuationStore({ now: () => now, idleTtlMs: 100, maxAgeMs: 10 });
+  const request = seed(store);
+  now = 5; store.markPending({ ...input(), geminiConversationId: 'remote-one' });
+  const ticket = store.begin(request); assert.equal(ticket.mode, 'resynced');
+  assert.equal(store.commit(ticket, { handle: handle(), assistant }), true);
+  assert.equal(store.getMapping(input()).turns, 2);
+  assert.equal(store.getMapping(input()).expiresAt, new Date(10).toISOString());
+  now = 10;
+  assert.equal(store.getMapping(input()).status, 'unmapped');
+  const fresh = store.begin(next(request));
+  assert.equal(fresh.mode, 'full'); assert.equal(fresh.reason, 'expired');
+  assert.equal(fresh.continuation, undefined);
+});
+test('manual resync consumes a remote turn and cannot extend its maximum turn count', () => {
+  const store = new ContinuationStore({ maxTurns: 2 }), request = seed(store);
+  store.markPending({ ...input(), geminiConversationId: 'remote-one' });
+  const ticket = store.begin(request); assert.equal(ticket.mode, 'resynced');
+  assert.equal(store.commit(ticket, { handle: handle(), assistant }), true);
+  assert.equal(store.getMapping(input()).status, 'unmapped');
+  assert.equal(store.getMapping(input()).syncVersion, 2);
+  const fresh = store.begin(next(request));
+  assert.equal(fresh.mode, 'full'); assert.equal(fresh.reason, 'expired');
+  assert.equal(fresh.continuation, undefined);
+});
+test('queueing manual sync never refreshes an idle cursor lifetime', () => {
+  let now = 0;
+  const store = new ContinuationStore({ now: () => now, idleTtlMs: 10 }), request = seed(store);
+  now = 9; store.markPending({ ...input(), geminiConversationId: 'remote-one' });
+  assert.equal(store.getMapping(input()).expiresAt, new Date(10).toISOString());
+  now = 10;
+  assert.equal(store.getMapping(input()).status, 'unmapped');
+  const fresh = store.begin(request);
+  assert.equal(fresh.mode, 'full'); assert.equal(fresh.reason, 'expired');
 });

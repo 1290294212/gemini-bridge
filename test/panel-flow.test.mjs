@@ -113,6 +113,7 @@ async function panel(initialOverrides = {}) {
         if (route === '/api/mapping/reset') {
           state.mapping = { ...state.mapping, status: 'unmapped', geminiConversationId: null, turns: 0, expiresAt: null };
         }
+        if (route === '/api/mapping/sync') state.mapping = { ...state.mapping, syncPending: true };
         return { ok: true, json: async () => route === '/api/state' ? structuredClone(state) : {} };
       },
     },
@@ -228,6 +229,67 @@ test('a late pre-reset poll cannot restore a discarded mapping in the panel', as
   assert.equal(page.get('mapping-id').textContent, '—');
   assert.equal(page.get('reset-mapping').disabled, true);
 });
+test('configuration is the default tab and account edit expands below its summary until saved or cancelled', async () => {
+  const page = await panel();
+  assert.equal(page.get('panel-session').hidden, false);
+  assert.equal(page.get('panel-accounts').hidden, true);
+  assert.equal(page.get('selection-form').hidden, true);
+  assert.equal(page.get('edit-selection').attributes['aria-expanded'], 'false');
+  page.get('edit-selection').onclick();
+  assert.equal(page.get('selection-form').hidden, false);
+  assert.equal(page.get('edit-selection').attributes['aria-expanded'], 'true');
+  page.get('model').value = 'gemini-hydrogen'; page.get('model').onchange();
+  page.get('cancel-selection').onclick();
+  assert.equal(page.get('selection-form').hidden, true);
+  assert.equal(page.get('model').value, 'gemini-neon');
+  assert.ok(!page.requests.some(request => request.route === '/api/select'));
+  page.get('edit-selection').onclick();
+  page.get('model').value = 'gemini-hydrogen'; page.get('model').onchange();
+  await page.get('selection-form').onsubmit({ preventDefault() {} });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(page.get('selection-form').hidden, true);
+  assert.match(page.get('current-binding').textContent, /Gemini Hydrogen/);
+});
+test('sync version and confirmed times stay visible while manual context synchronization is queued', async () => {
+  const progress = { ...mapped(), syncVersion: 3, initializedAt: '2026-12-11T02:00:00Z',
+    lastSyncedAt: '2026-12-11T03:00:00Z', lastIncrementalAt: '2026-12-11T03:00:00Z',
+    syncedMessageCount: 18, syncPending: false };
+  const page = await panel({ mapping: progress });
+  assert.equal(page.get('mapping-version').textContent, 'v3');
+  assert.match(page.get('mapping-progress').textContent, /18/);
+  assert.ok(page.get('mapping-last-sync').textContent !== '—');
+  assert.equal(page.get('sync-context').disabled, false);
+  await page.get('sync-context').onclick();
+  assert.equal(page.get('mapping-version').textContent, 'v3');
+  assert.equal(page.get('sync-context').disabled, true);
+  assert.match(page.get('mapping-help').textContent, /下次发送.*完整同步/);
+  assert.deepEqual(page.requests.find(request => request.route === '/api/mapping/sync').body, {
+    accountId: 'account-fixture-a', conversationId: 'conversation-fixture', model: 'gemini-neon',
+    thinking: 1, geminiConversationId: 'synthetic-gemini-session-A',
+  });
+  assert.ok(!page.requests.some(request => /generate|send-message/.test(request.route)));
+  const lost = await panel({ mapping: { ...progress, status: 'unmapped', geminiConversationId: null } });
+  assert.equal(lost.get('mapping-version').textContent, 'v3');
+  assert.equal(lost.get('sync-context').disabled, true);
+  assert.match(lost.get('mapping-help').textContent, /最近成功|上次.*进度/);
+});
+test('request loading reflects only a real in-flight request and stops on unknown or terminal state', async () => {
+  const page = await panel({ request: { status: 'running', startedAt: '2026-12-11T03:00:00Z', model: 'gemini-neon' } });
+  assert.equal(page.get('request-spinner').hidden, false);
+  assert.equal(page.get('activity-origin').textContent, '请求中');
+  assert.match(page.get('activity').textContent, /Gemini Neon/);
+  page.failState();
+  await [...page.timers.values()].find(timer => timer.delay === 3000).callback();
+  assert.equal(page.get('request-spinner').hidden, true);
+  const idle = await panel({ request: { status: 'idle', startedAt: null, model: null } });
+  assert.equal(idle.get('request-spinner').hidden, true);
+});
+test('a complete resync reply without a reusable cursor never claims synchronization committed', async () => {
+  const page = await panel({ lastReply: { model: 'gemini-neon', at: '2026-12-11T03:00:00Z',
+    session: { mode: 'resynced', reusable: false, fullBytes: 10000, wireBytes: 11000 } } });
+  assert.doesNotMatch(page.get('activity').textContent, /同步成功/);
+  assert.match(page.get('activity').textContent, /未建立|未提交/);
+});
 
 test('a late status from cancelled OAuth cannot overwrite a newer login', async () => {
   const page = await panel();
@@ -293,11 +355,11 @@ test('recent response distinguishes continuation and full replay without claimin
   assert.match(full.get('activity').textContent, /完整上下文/);
 });
 
-test('tabs default to accounts, switch cleanly, dirty badge tracks draft edits, and takeover indicator reflects live mode', async () => {
+test('tabs default to configuration, switch cleanly, dirty badge tracks draft edits, and takeover indicator reflects live mode', async () => {
   const page = await panel();
-  assert.equal(page.get('panel-accounts').hidden, false);
-  assert.equal(page.get('panel-session').hidden, true);
-  assert.equal(page.get('tab-accounts').attributes['aria-selected'], 'true');
+  assert.equal(page.get('panel-accounts').hidden, true);
+  assert.equal(page.get('panel-session').hidden, false);
+  assert.equal(page.get('tab-session').attributes['aria-selected'], 'true');
   assert.equal(page.get('dirty-badge').hidden, true);
   assert.equal(page.get('takeover-indicator').hidden, false);
   assert.match(page.get('takeover-text').textContent, /Gemini 接管会话中/);

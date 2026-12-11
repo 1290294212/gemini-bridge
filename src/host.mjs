@@ -78,27 +78,32 @@ export function json(res, status, value) {
 }
 
 function safeSession(value) {
-  if (!value || !['full', 'continued'].includes(value.mode)
+  if (!value || !['full', 'continued', 'resynced'].includes(value.mode)
     || !Number.isSafeInteger(value.fullBytes) || value.fullBytes < 0 || value.fullBytes > 4 * 1024 * 1024
     || !Number.isSafeInteger(value.wireBytes) || value.wireBytes < 0 || value.wireBytes > 4 * 1024 * 1024) return undefined;
   const reason = ['first_request', 'expired', 'context_changed', 'history_changed', 'media',
-    'matched_history', 'no_host_session'].includes(value.reason) ? value.reason : 'first_request';
+    'matched_history', 'no_host_session', 'manual_sync'].includes(value.reason) ? value.reason : 'first_request';
   return { mode: value.mode, reason, reusable: value.reusable === true,
     fullBytes: value.fullBytes, wireBytes: value.wireBytes };
 }
 
+const safeIso = value => typeof value === 'string' && value.length <= 32
+  && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value ? value : null;
+const safeCount = value => Number.isSafeInteger(value) && value >= 0 ? value : 0;
 function safeMapping({ accountId, conversationId, model, thinking }, value) {
   const remoteId = typeof value?.geminiConversationId === 'string' && value.geminiConversationId.length > 0
     && value.geminiConversationId.length <= 256 ? value.geminiConversationId : null;
   const status = value?.status === 'busy' ? 'busy'
     : value?.status === 'mapped' && remoteId !== null ? 'mapped' : 'unmapped';
   const live = status !== 'unmapped';
-  const expiresAt = live && typeof value?.expiresAt === 'string' && value.expiresAt.length <= 32
-    && Number.isFinite(Date.parse(value.expiresAt))
-    && new Date(value.expiresAt).toISOString() === value.expiresAt ? value.expiresAt : null;
+  const expiresAt = live ? safeIso(value?.expiresAt) : null;
   return { accountId, conversationId, model, thinking, status,
     geminiConversationId: live ? remoteId : null,
-    turns: live && Number.isSafeInteger(value?.turns) && value.turns >= 0 ? value.turns : 0, expiresAt };
+    turns: live ? safeCount(value?.turns) : 0, expiresAt,
+    syncVersion: safeCount(value?.syncVersion),
+    initializedAt: safeIso(value?.initializedAt), lastSyncedAt: safeIso(value?.lastSyncedAt),
+    lastIncrementalAt: safeIso(value?.lastIncrementalAt), syncedMessageCount: safeCount(value?.syncedMessageCount),
+    syncPending: live && remoteId !== null && value?.syncPending === true };
 }
 
 export async function readJson(req, max = 65536) {
@@ -416,10 +421,13 @@ export async function createHost({
         gemini.getMapping?.({ accountId: binding.accountId, conversationId,
           model: binding.model, thinking: binding.thinking })) : null;
       if (mapping && active.has(conversationId)) mapping.status = 'busy';
+      const request = active.get(conversationId);
       return {
         enabled, closing, conversationId,
         binding,
         defaultBinding: binding, accounts: accountRows, models, mapping,
+        request: request ? { status: 'running', startedAt: request.startedAt, model: request.binding.model }
+          : { status: 'idle', startedAt: null, model: null },
         host: {
           status: current,
           canSwitch: current === 'idle' && active.size === 0
@@ -502,7 +510,7 @@ export async function createHost({
           assertConnected();
           if (active.get(cid)) throw fault('HOST_BUSY', 409);
           controller = new AbortController();
-          active.set(cid, { controller, binding });
+          active.set(cid, { controller, binding, startedAt: new Date(now()).toISOString() });
           owned.add(cid);
           started = true;
         });
@@ -554,6 +562,36 @@ export async function createHost({
       proxy.listen(0, '127.0.0.1', resolve);
     });
     const proxyUrl = 'http://127.0.0.1:' + proxy.address().port + capability;
+
+    async function changeMapping(input, sync) {
+      const conversationId = cidValue(input?.conversationId), expected = selection(input);
+      const geminiConversationId = input.geminiConversationId;
+      if (typeof geminiConversationId !== 'string' || !geminiConversationId.length
+        || geminiConversationId.length > 256) throw fault('INVALID_REQUEST');
+      await serialize(async () => {
+        if (!defaultBinding || Object.keys(expected).some(key => defaultBinding[key] !== expected[key])) {
+          throw fault('MAPPING_SELECTION_CHANGED', 409);
+        }
+        await checkUnlocked(expected.accountId);
+        await account(expected.accountId);
+        for (const summary of await loadedSummaries()) {
+          if (summary.conversationId === conversationId) summaryIdle(summary);
+        }
+        await idle(conversationId);
+        ensureOpen();
+        const query = { ...expected, conversationId }, mapping = gemini.getMapping?.(query);
+        if (mapping?.status === 'busy') throw fault('HOST_BUSY', 409);
+        if (mapping?.status !== 'mapped') throw fault('MAPPING_NOT_FOUND', 409);
+        if (mapping.geminiConversationId !== geminiConversationId) throw fault('MAPPING_CHANGED', 409);
+        if (sync) {
+          if (typeof gemini.requestContextSync !== 'function') throw fault('MAPPING_NOT_FOUND', 409);
+          gemini.requestContextSync({ ...query, geminiConversationId });
+        } else gemini.clearContinuations?.(query);
+        circuits.delete(conversationId);
+        errors.delete(conversationId);
+      });
+      return state({ conversationId });
+    }
 
     return Object.freeze({
       proxyUrl, state,
@@ -612,32 +650,8 @@ export async function createHost({
         });
         return state({ conversationId: input.conversationId ?? null });
       },
-      async resetMapping(input) {
-        const conversationId = cidValue(input?.conversationId), expected = selection(input);
-        const geminiConversationId = input.geminiConversationId;
-        if (typeof geminiConversationId !== 'string' || !geminiConversationId.length
-          || geminiConversationId.length > 256) throw fault('INVALID_REQUEST');
-        await serialize(async () => {
-          if (!defaultBinding || Object.keys(expected).some(key => defaultBinding[key] !== expected[key])) {
-            throw fault('MAPPING_SELECTION_CHANGED', 409);
-          }
-          await checkUnlocked(expected.accountId);
-          await account(expected.accountId);
-          for (const summary of await loadedSummaries()) {
-            if (summary.conversationId === conversationId) summaryIdle(summary);
-          }
-          await idle(conversationId);
-          ensureOpen();
-          const query = { ...expected, conversationId }, mapping = gemini.getMapping?.(query);
-          if (mapping?.status === 'busy') throw fault('HOST_BUSY', 409);
-          if (mapping?.status !== 'mapped') throw fault('MAPPING_NOT_FOUND', 409);
-          if (mapping.geminiConversationId !== geminiConversationId) throw fault('MAPPING_CHANGED', 409);
-          gemini.clearContinuations?.(query);
-          circuits.delete(conversationId);
-          errors.delete(conversationId);
-        });
-        return state({ conversationId });
-      },
+      async resetMapping(input) { return changeMapping(input, false); },
+      async syncContext(input) { return changeMapping(input, true); },
       async retry({ conversationId = null } = {}) {
         if (conversationId !== null) conversationId = cidValue(conversationId);
         await serialize(async () => {
@@ -680,7 +694,7 @@ export async function createHost({
             await checkUnlocked(id);
             await account(id, false);
             await referencesIdle(id);
-            gemini.clearContinuations?.({ accountId: id });
+            gemini.clearContinuations?.({ accountId: id }, { forgetProgress: true });
             locks.set(id, 'starting');
           }
           try {
@@ -722,7 +736,7 @@ export async function createHost({
         return serialize(async () => {
           await checkUnlocked(accountId);
           await referencesIdle(accountId);
-          gemini.clearContinuations?.({ accountId });
+          gemini.clearContinuations?.({ accountId }, { forgetProgress: true });
           locks.set(accountId, 'remove');
           try {
             const result = await accounts.remove(accountId);
@@ -745,10 +759,10 @@ export async function createHost({
       close() {
         if (closePromise) return closePromise;
         closing = true;
-        gemini.clearContinuations?.();
+        gemini.clearContinuations?.({}, { forgetProgress: true });
         closePromise = (async () => {
           await tail;
-          gemini.clearContinuations?.();
+          gemini.clearContinuations?.({}, { forgetProgress: true });
           const cancellation = [];
           for (const cid of owned) {
             if (active.has(cid) || await status(cid) !== 'idle') {
@@ -771,7 +785,7 @@ export async function createHost({
             setTimeout(() => proxy.closeAllConnections?.(), 100).unref();
           });
           await accounts.close().catch(() => {});
-          gemini.clearContinuations?.();
+          gemini.clearContinuations?.({}, { forgetProgress: true });
           await unlock();
           return { restoreStatus, cancellation };
         })();

@@ -7,8 +7,9 @@ let pendingEnable = false;
 let lastAccountsKey = '', login = null, editAccountId = '', removeAccountId = '';
 let localPoll, loginPoll, copyTimer;
 let loginEpoch = 0;
-let activeTab = 'accounts';
+let activeTab = 'session';
 let loadEpoch = 0;
+let selectionExpanded = false;
 const initialQuotaRequested = new Set();
 const refreshingAccounts = new Set();
 
@@ -84,6 +85,12 @@ function canResetMapping() {
     && typeof mapping.geminiConversationId === 'string' && mapping.geminiConversationId.length > 0;
 }
 
+function renderEditor() {
+  $('selection-form').hidden = !selectionExpanded;
+  $('edit-selection').setAttribute('aria-expanded', String(selectionExpanded));
+  $('edit-selection').textContent = selectionExpanded ? '收起' : activeBinding() ? '编辑' : '配置';
+}
+
 function renderMapping() {
   const saved = activeBinding(), mapping = currentMapping();
   $('mapping-account').textContent = saved
@@ -95,10 +102,21 @@ function renderMapping() {
     : mapping?.status === 'mapped' ? '已映射' : mapping?.status === 'busy' ? '请求中' : '待建立';
   $('mapping-status').textContent = status;
   $('mapping-status').className = 'badge' + (status === '已映射' ? ' badge-ok' : status === '请求中' ? ' badge-warn' : '');
+  const version = Number.isSafeInteger(mapping?.syncVersion) && mapping.syncVersion > 0 ? mapping.syncVersion : 0;
+  $('mapping-version').textContent = version ? `v${version}` : '未初始化';
+  for (const [id, field] of [['mapping-initialized', 'initializedAt'], ['mapping-last-sync', 'lastSyncedAt'],
+    ['mapping-last-incremental', 'lastIncrementalAt']]) {
+    $(id).textContent = mapping?.[field] ? date(mapping[field]) : '—';
+  }
+  $('mapping-progress').textContent = version
+    ? `已确认同步 ${mapping.syncedMessageCount ?? 0} 条宿主消息` : '尚未同步';
+  $('sync-context').textContent = mapping?.syncPending ? '已安排同步' : '上下文同步';
   $('mapping-help').textContent = !conversationId ? '在 Antigravity 会话中打开面板后查看映射。'
     : !saved ? '先保存接管账号和模型，发送时建立对应映射。'
-    : mapping?.status === 'mapped' ? '已同步且历史匹配时只发送增量；重新建立将在下次发送时完整初始化。'
+    : mapping?.syncPending ? '下次发送时完整同步最新上下文，成功后恢复增量。'
+    : mapping?.status === 'mapped' ? '历史匹配时只发送增量。怀疑上下文缺失时，可手动安排同步。'
     : mapping?.status === 'busy' ? '当前请求处理中，完成后更新映射。'
+    : version ? '以上为最近成功同步进度；下次发送时创建并完整初始化。'
     : '下次发送时创建并完整初始化。';
 }
 
@@ -219,6 +237,9 @@ function renderButtons() {
   $('retry').hidden = !state.lastError;
   $('retry').disabled = working || !canSwitch;
   $('reset-mapping').disabled = !canResetMapping();
+  $('sync-context').disabled = !canResetMapping() || currentMapping()?.syncPending === true;
+  $('edit-selection').disabled = working || !canSwitch;
+  renderEditor();
 }
 
 function renderState() {
@@ -276,7 +297,13 @@ function renderState() {
   $('accounts-count').textContent = String(state.accounts.length);
   $('accounts-alert-dot').hidden = !state.accounts.some(account => account.status !== 'ready');
 
-  if (state.lastError) {
+  const requesting = state.request?.status === 'running';
+  $('request-spinner').hidden = !requesting;
+  if (requesting) {
+    $('activity-origin').textContent = '请求中';
+    $('activity-origin').className = 'badge badge-accent';
+    $('activity').textContent = `${modelName(state.request.model)} · ${date(state.request.startedAt)} 开始 · 等待 Gemini 完整回复`;
+  } else if (state.lastError) {
     $('activity-origin').textContent = '请求已停止';
     $('activity-origin').className = 'badge badge-danger';
     $('activity').textContent = humanError(state.lastError.code || state.lastError.error?.code);
@@ -290,6 +317,7 @@ function renderState() {
       ? Math.round(100 * Math.max(0, 1 - session.wireBytes / session.fullBytes)) : 0;
     const sessionText = session?.mode === 'continued'
       ? ` · 会话续接 · 提示文本减少 ${reduction}%`
+      : session?.mode === 'resynced' ? (session.reusable ? ' · 完整上下文同步成功' : ' · 同步映射未提交，下次发送完整初始化')
       : session?.mode === 'full' ? ' · 完整上下文' : '';
     $('activity').textContent = `${modelName(recent.model)} · ${date(recent.at || recent.completedAt || recent.timestamp)} · 已通过响应校验${toolsText}${sessionText}`;
   } else {
@@ -473,6 +501,11 @@ async function load() {
     pendingEnable = false;
     if (state) {
       state.host = { ...state.host, status: 'unknown', canSwitch: false };
+      state.request = { status: 'idle', startedAt: null, model: null };
+      $('request-spinner').hidden = true;
+      $('activity-origin').textContent = '状态未知';
+      $('activity-origin').className = 'badge badge-warn';
+      $('activity').textContent = '暂时无法确认当前请求状态。';
       $('host-status').textContent = '暂时无法确认会话状态';
       $('host-dot').className = 'dot';
       renderBanners();
@@ -489,29 +522,40 @@ function selected() {
 $('tab-accounts').onclick = () => switchTab('accounts');
 $('tab-session').onclick = () => switchTab('session');
 $('tab-accounts').addEventListener('keydown', event => {
-  if (event.key === 'ArrowRight') { switchTab('session'); $('tab-session').focus(); }
+  if (event.key === 'ArrowLeft') { switchTab('session'); $('tab-session').focus(); }
 });
 $('tab-session').addEventListener('keydown', event => {
-  if (event.key === 'ArrowLeft') { switchTab('accounts'); $('tab-accounts').focus(); }
+  if (event.key === 'ArrowRight') { switchTab('accounts'); $('tab-accounts').focus(); }
 });
-switchTab('accounts');
+switchTab('session');
 $('go-add-account').onclick = () => { switchTab('accounts'); openLogin(); };
 $('notice-close').onclick = () => notice('');
 
 $('selection-form').onsubmit = event => {
   event.preventDefault();
   const shouldEnable = pendingEnable;
-  action(async () => {
+  return action(async () => {
     await api('/api/select', { ...(conversationId ? { conversationId } : {}), ...selected() });
     if (shouldEnable) {
       await api('/api/mode', { ...(conversationId ? { conversationId } : {}), enabled: true });
       pendingEnable = false;
     }
     editingSelection = false;
+    selectionExpanded = false;
     lastAccountsKey = '';
   }, shouldEnable
     ? '已保存配置，Gemini 正在接管所有对话。'
     : (state?.enabled ? '配置已更新，后续对话将使用新配置。' : '配置已保存，开启总开关后生效。'));
+};
+
+$('edit-selection').onclick = () => {
+  if (working || !state?.host.canSwitch || state.closing) return;
+  if (selectionExpanded) { $('cancel-selection').onclick(); return; }
+  selectionExpanded = true; renderEditor();
+};
+$('cancel-selection').onclick = () => {
+  selectionExpanded = false; editingSelection = false; pendingEnable = false; bindingRevision = '';
+  renderState();
 };
 
 for (const id of ['execution-account', 'model', 'thinking']) {
@@ -523,7 +567,7 @@ $('mode-toggle').onclick = () => {
   const saved = activeBinding();
   if (!state.enabled && !saved) {
     pendingEnable = !pendingEnable;
-    if (pendingEnable) switchTab('session');
+    if (pendingEnable) { switchTab('session'); selectionExpanded = true; }
     renderState();
     return;
   }
@@ -542,7 +586,16 @@ $('reset-mapping').onclick = () => {
       await load();
       throw error;
     }
-  }, '已放弃当前映射，下次发送时重新建立并同步完整上下文。');
+  }, '已取消当前映射，下次发送时新建 Gemini 会话并完整初始化。');
+};
+$('sync-context').onclick = () => {
+  if (!canResetMapping() || currentMapping()?.syncPending) return;
+  const { accountId, conversationId, model, thinking, geminiConversationId } = currentMapping();
+  return action(async () => {
+    try {
+      await api('/api/mapping/sync', { accountId, conversationId, model, thinking, geminiConversationId });
+    } catch (error) { await load(); throw error; }
+  }, '已安排上下文同步。下次发送时同步最新完整上下文，随后恢复增量。');
 };
 $('add-account').onclick = () => openLogin();
 

@@ -453,7 +453,8 @@ test('preserves requested names from parametersJsonSchema and more than 64 decla
 // Real pinned provider + native codec, fake wire transport only: no auth or network.
 async function wireFixture({ text = JSON.stringify({ role: 'assistant', content: 'Actual fixture answer.' }),
   mode = 3, thinking = 2, complete = true, end = true, failOpen = false,
-  endDelayMs = 0, terminalHttpStatus = 200, timeoutMs = 1000, withContinuation = false } = {}) {
+  endDelayMs = 0, terminalHttpStatus = 200, timeoutMs = 1000, withContinuation = false,
+  remoteForTurn = () => 'fixture-remote-conversation' } = {}) {
   const { lengthDelimited: m, varintField: v } = await import('../vendor/gemini-app2api/native-wire/protobuf.mjs');
   const seen = { tokens: [], turns: [], uploads: [], cancelled: 0 };
   const frame = m(1003, m(1, Buffer.concat([
@@ -475,7 +476,7 @@ async function wireFixture({ text = JSON.stringify({ role: 'assistant', content:
       return {
         events: { async *[Symbol.asyncIterator]() {
           if (withContinuation) yield { type: 'frame', bytes: m(1014, m(1, Buffer.concat([
-            m(1, Buffer.from('fixture-remote-conversation')), m(2, Buffer.from('opaque-fixture-session')),
+            m(1, Buffer.from(remoteForTurn(seen.turns.length))), m(2, Buffer.from('opaque-fixture-session')),
           ]))) };
           yield { type: 'frame', bytes: frame };
           if (endDelayMs) await new Promise(resolve => setTimeout(resolve, endDelayMs));
@@ -622,4 +623,109 @@ test('preflight failure for one thinking level preserves a completed cursor for 
   await assert.rejects(gemini.generate('a', input, { ...options, thinking: 1, signal: controller.signal }));
   await gemini.generate('a', followedBy(input, first.response), options);
   assert.ok(seen[1][3].continuation);
+});
+
+test('manual sync queues without generation then sends complete latest context once to the same provider conversation', async () => {
+  const { gemini, seen } = fake(complete(undefined, { continuationHandle: sessionHandle() }));
+  assert.equal(typeof gemini.requestContextSync, 'function');
+  const input = body(), options = { conversationId: 'host-one' }, query = { accountId: 'a', ...options,
+    model: 'gemini-neon', thinking: 2, geminiConversationId: 'private-remote-conversation' };
+  const first = await gemini.generate('a', input, options);
+  gemini.requestContextSync(query); gemini.requestContextSync(query); assert.equal(seen.length, 1);
+  const latest = followedBy(input, first.response, 'CURRENT ONLY TASK');
+  latest.systemInstruction.parts.push({ text: 'NEW COMPLETE PROJECT INSTRUCTIONS' });
+  latest.tools[0].functionDeclarations.push(tool('new_tool'));
+  const synced = await gemini.generate('a', latest, options);
+  const wire = seen[1][3];
+  assert.equal(wire.continuation.expectedConvId, query.geminiConversationId);
+  assert.deepEqual(wire.continuation.bytes, sessionHandle().bytes);
+  assert.equal(wire.wireMessages.length, 1);
+  assert.match(wire.wireMessages[0].content, /Replace.*(?:previous|prior).*HOST_CONTEXT/i);
+  assert.match(wire.wireMessages[0].content, /NEW COMPLETE PROJECT INSTRUCTIONS/);
+  assert.match(wire.wireMessages[0].content, /CURRENT ONLY TASK/);
+  assert.match(wire.wireMessages[0].content, /new_tool/);
+  const prepared = prepareRequest(latest);
+  const hostJson = wire.wireMessages[0].content.split('\n\nHOST_CONTEXT:\n')[1].split('\n\nAVAILABLE_TOOLS:\n')[0];
+  assert.deepEqual(JSON.parse(hostJson), prepared.hostContext);
+  assert.equal((wire.wireMessages[0].content.match(/first task/g) ?? []).length, 1);
+  assert.equal(synced.session.mode, 'resynced'); assert.equal(synced.session.reason, 'manual_sync');
+  assert.equal(gemini.getMapping(query).syncVersion, 2);
+  await gemini.generate('a', followedBy(latest, synced.response), options);
+  assert.equal(seen[2][3].continuation.expectedConvId, query.geminiConversationId);
+  assert.match(seen[2][3].wireMessages[0].content, /HOST_CONTEXT_DELTA/);
+  assert.doesNotMatch(seen[2][3].wireMessages[0].content, /NEW COMPLETE PROJECT INSTRUCTIONS|first task/);
+});
+test('actual native transport receives same-conversation full resync and returns to incremental history', async () => {
+  const { gemini, seen } = await wireFixture({ withContinuation: true });
+  const input = body(), options = { conversationId: 'host-one' }, query = { accountId: 'a', ...options,
+    model: 'gemini-neon', thinking: 2, geminiConversationId: 'fixture-remote-conversation' };
+  const first = await gemini.generate('a', input, options);
+  gemini.requestContextSync(query);
+  const latest = followedBy(input, first.response, 'Latest actual host task');
+  latest.systemInstruction.parts.push({ text: 'COMPLETE FRESH HOST RULES' });
+  const synced = await gemini.generate('a', latest, options);
+  assert.equal(synced.session.mode, 'resynced');
+  assert.equal(gemini.getMapping(query).geminiConversationId, 'fixture-remote-conversation');
+  assert.ok(Buffer.isBuffer(seen.turns[1].continuation));
+  assert.equal(seen.turns[1].messages.length, 1);
+  assert.match(seen.turns[1].messages[0].content, /COMPLETE FRESH HOST RULES/);
+  await gemini.generate('a', followedBy(latest, synced.response), options);
+  assert.equal(gemini.getMapping(query).geminiConversationId, 'fixture-remote-conversation');
+  assert.deepEqual(seen.turns[2].continuation, seen.turns[1].continuation);
+  assert.match(seen.turns[2].messages[0].content, /HOST_CONTEXT_DELTA/);
+  assert.doesNotMatch(seen.turns[2].messages[0].content, /COMPLETE FRESH HOST RULES/);
+});
+test('failed or rejected manual sync never advances successful metadata or retries the request', async () => {
+  for (const failure of ['transport', 'incomplete', 'downgrade', 'schema', 'remote']) {
+    let calls = 0;
+    const gemini = createGemini({ getAccessToken: async () => 'fixture', provider: { async runTurn() {
+      calls++;
+      if (calls === 2 && failure === 'transport') throw Object.assign(Error('fixture'), { code: 'NATIVE_TURN_FAILED' });
+      return complete(undefined, { continuationHandle: sessionHandle(), ...(calls === 2 ? {
+        ...(failure === 'incomplete' ? { incomplete: true } : {}),
+        ...(failure === 'downgrade' ? { model: 'wrong-model' } : {}),
+        ...(failure === 'schema' ? { content: 'not-json' } : {}),
+        ...(failure === 'remote' ? { continuationHandle: { ...sessionHandle(), conversationId: 'wrong-remote' } } : {}),
+      } : {}) });
+    } } });
+    const options = { conversationId: 'host-one' }, input = body(), query = { accountId: 'a', ...options,
+      model: 'gemini-neon', thinking: 2, geminiConversationId: 'private-remote-conversation' };
+    const first = await gemini.generate('a', input, options), before = gemini.getMapping(query);
+    gemini.requestContextSync(query);
+    if (failure === 'remote') assert.equal((await gemini.generate('a', followedBy(input, first.response), options)).session.reusable, false);
+    else await assert.rejects(gemini.generate('a', followedBy(input, first.response), options));
+    const after = gemini.getMapping(query);
+    for (const key of ['syncVersion', 'initializedAt', 'lastSyncedAt', 'lastIncrementalAt', 'syncedMessageCount']) {
+      assert.equal(after[key], before[key], failure + ' ' + key);
+    }
+    assert.equal(after.status, 'unmapped'); assert.equal(after.syncPending, false); assert.equal(calls, 2);
+  }
+});
+
+test('actual native resync rejects a different remote ID before committing successful progress', async () => {
+  const { gemini, seen } = await wireFixture({ withContinuation: true,
+    remoteForTurn: turn => turn === 1 ? 'fixture-remote-conversation' : 'wrong-remote' });
+  const input = body(), options = { conversationId: 'host-one' }, query = { accountId: 'a', ...options,
+    model: 'gemini-neon', thinking: 2, geminiConversationId: 'fixture-remote-conversation' };
+  const first = await gemini.generate('a', input, options), before = gemini.getMapping(query);
+  gemini.requestContextSync(query);
+  await assert.rejects(gemini.generate('a', followedBy(input, first.response), options), code('CONTINUATION_STALE_HANDLE'));
+  assert.equal(seen.turns.length, 2); assert.equal(gemini.getMapping(query).syncVersion, before.syncVersion);
+  assert.equal(gemini.getMapping(query).status, 'unmapped');
+});
+
+test('manual sync without a valid refreshed handle leaves prior progress and drops reusable mapping', async () => {
+  let calls = 0;
+  const gemini = createGemini({ getAccessToken: async () => 'fixture', provider: { async runTurn() {
+    return complete(undefined, { continuationHandle: ++calls === 1 ? sessionHandle() : null });
+  } } });
+  const input = body(), query = { accountId: 'a', conversationId: 'host-one', model: 'gemini-neon', thinking: 2,
+    geminiConversationId: 'private-remote-conversation' };
+  const first = await gemini.generate('a', input, query), before = gemini.getMapping(query);
+  gemini.requestContextSync(query);
+  const result = await gemini.generate('a', followedBy(input, first.response), query);
+  assert.equal(result.session.mode, 'resynced'); assert.equal(result.session.reusable, false);
+  const after = gemini.getMapping(query);
+  assert.equal(after.status, 'unmapped'); assert.equal(after.syncVersion, before.syncVersion);
+  assert.equal(after.lastSyncedAt, before.lastSyncedAt); assert.equal(after.syncedMessageCount, input.contents.length);
 });
