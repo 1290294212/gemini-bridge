@@ -114,7 +114,10 @@ async function panel(initialOverrides = {}) {
         if (route === '/api/mapping/reset') {
           state.mapping = { ...state.mapping, status: 'unmapped', geminiConversationId: null, turns: 0, expiresAt: null };
         }
-        if (route === '/api/mapping/sync') state.mapping = { ...state.mapping, syncPending: true };
+        if (route === '/api/mapping/sync') {
+          state.mapping = { ...state.mapping, syncPending: true };
+          if (state.lastError?.conversationId === body.conversationId) state.lastError = null;
+        }
         return { ok: true, json: async () => route === '/api/state' ? structuredClone(state) : {} };
       },
     },
@@ -419,6 +422,21 @@ test('circuit banner and busy banner surface top-level retry and cancel controls
   assert.equal(busyPage.get('cancel').hidden, false);
   assert.equal(busyPage.get('mode-toggle').disabled, true);
   assert.equal(busyPage.get('apply-selection').disabled, true);
+});
+
+test('an interrupted first initialization offers explicit synchronization in the error banner', async () => {
+  const page = await panel({
+    lastError: { code: 'NATIVE_TURN_ABORTED', conversationId: 'conversation-fixture' },
+    mapping: { ...mapped(), status: 'blocked', geminiConversationId: null, blockedReason: 'request_failed' },
+  });
+  assert.equal(page.get('retry').textContent, '重新同步');
+  assert.match(page.get('circuit-message').textContent, /首次初始化.*下一次/);
+  await page.get('retry').onclick();
+  assert.equal(page.requests.some(request => request.route === '/api/retry'), false);
+  assert.equal(page.requests.find(request => request.route === '/api/mapping/sync').body.geminiConversationId, null);
+  assert.equal(page.get('retry').disabled, true);
+  assert.equal(page.get('activity-origin').textContent, '待同步');
+  assert.match(page.get('notice-text').textContent, /下次发送/);
 });
 
 test('recent response distinguishes continuation and full replay without claiming token savings', async () => {

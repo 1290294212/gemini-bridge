@@ -46,6 +46,7 @@ const PUBLIC_CODES = new Set(`
   CONTEXT_SYNC_REQUIRED UNSUPPORTED_MEDIA_CONTINUATION CONTINUATION_CAPACITY
   CONTINUATION_STORAGE_INVALID CONTINUATION_STORAGE_FAILED
   CONTEXT_CHECKPOINT_LIMIT
+  CONTEXT_CHECK_FAILED CONTEXT_CHECK_UNAVAILABLE
 `.trim().split(/\s+/));
 
 export function publicError(error) {
@@ -62,6 +63,8 @@ export function publicError(error) {
     CONTINUATION_STALE_HANDLE: 'Gemini 会话续接已失效，已停止发送。请手动同步上下文或取消映射，不会自动全量初始化。',
     CONTINUATION_BUSY: '同一会话的 Gemini 请求仍在执行，请等待完成。',
     CONTEXT_SYNC_REQUIRED: '当前会话无法确认安全续接，未发送任何全量上下文。请手动同步上下文或取消映射。',
+    CONTEXT_CHECK_FAILED: '未能核对远端上下文回执。请检查远端上下文或手动重新同步。',
+    CONTEXT_CHECK_UNAVAILABLE: '当前映射没有可用于核对的远端回执。',
     UNSUPPORTED_MEDIA_CONTINUATION: '当前媒体无法确认续接，未自动重新初始化。请手动同步上下文。',
     CONTINUATION_CAPACITY: '本地会话映射容量已满，已停止新建，不会自动丢弃已有映射。',
     CONTINUATION_STORAGE_INVALID: '本地会话映射记录无法校验，已停止，未自动重新初始化。',
@@ -123,10 +126,11 @@ function safeMapping({ accountId, conversationId, model, thinking }, value) {
     syncPending: live && remoteId !== null && value?.syncPending === true,
     ...(status === 'blocked' ? {
       requiresSync: true,
-      blockedReason: ['history_changed', 'request_failed', 'invalid_handle', 'unsupported_media', 'interrupted', 'invalid_assistant']
+      blockedReason: ['history_changed', 'request_failed', 'invalid_handle', 'unsupported_media', 'interrupted', 'invalid_assistant', 'context_check_failed']
         .includes(value?.blockedReason) ? value.blockedReason : 'request_failed',
       syncPending: value?.syncPending === true,
     } : {}),
+    ...(value?.canCheckContext === true ? { canCheckContext: true, canAutoCheckContext: value.canAutoCheckContext === true } : {}),
     ...(mediaProgress ? { nonReusableReason: 'media', lastGeminiConversationId: lastRemoteId } : {}) };
 }
 
@@ -553,9 +557,13 @@ export async function createHost({
           });
           if (controller.signal.aborted) throw fault('REQUEST_ABORTED', 499);
         } catch (error) {
-          circuits.add(cid);
           const code = PUBLIC_CODES.has(error?.code) ? error.code
             : controller.signal.aborted ? 'REQUEST_ABORTED' : 'BACKEND_FAILED';
+          const mapping = gemini.getMapping?.({ ...binding, conversationId: cid });
+          // A stopped host invocation may attempt a new turn from a verified
+          // receipt. Ordinary backend failures still require explicit retry.
+          if (!(controller.signal.aborted && mapping?.canAutoCheckContext)) circuits.add(cid);
+          else circuits.delete(cid);
           const reason = error?.nativeEvidence?.toolProtocolReason;
           errors.set(cid, { code, at: new Date(now()).toISOString(), conversationId: cid,
             ...(TOOL_JSON_REASONS.includes(reason) ? { toolProtocolReason: reason } : {}) });
@@ -571,6 +579,7 @@ export async function createHost({
           ...(safeSession(result.session) ? { session: safeSession(result.session) } : {}),
         });
         requestLog.finish(requestId, { status: 'succeeded', toolCalls: toolNames.length });
+        circuits.delete(cid);
         errors.delete(cid);
         const envelope = { response: result.response, traceId: '', metadata: {} };
         if (route === 'streamGenerateContent') {
@@ -600,7 +609,7 @@ export async function createHost({
     });
     const proxyUrl = 'http://127.0.0.1:' + proxy.address().port + capability;
 
-    async function changeMapping(input, sync) {
+    async function changeMapping(input, operation) {
       const conversationId = cidValue(input?.conversationId), expected = selection(input);
       const geminiConversationId = input.geminiConversationId;
       if (geminiConversationId !== null && (typeof geminiConversationId !== 'string' || !geminiConversationId.length
@@ -620,7 +629,24 @@ export async function createHost({
         if (mapping?.status === 'busy') throw fault('HOST_BUSY', 409);
         if (!['mapped', 'blocked'].includes(mapping?.status)) throw fault('MAPPING_NOT_FOUND', 409);
         if (mapping.geminiConversationId !== geminiConversationId) throw fault('MAPPING_CHANGED', 409);
-        if (sync) {
+        if (operation === 'check') {
+          if (mapping.canCheckContext !== true || typeof gemini.checkContext !== 'function') {
+            throw fault('CONTEXT_CHECK_UNAVAILABLE', 409);
+          }
+          const requestId = requestLog.start(query);
+          const controller = new AbortController();
+          active.set(conversationId, { controller, binding: defaultBinding, contextCheck: true, startedAt: new Date(now()).toISOString() });
+          try {
+            await gemini.checkContext({ ...query, signal: controller.signal,
+              onRequestMetrics: metrics => requestLog.update(requestId, metrics) });
+            requestLog.finish(requestId, { status: 'succeeded', toolCalls: 0 });
+          } catch (error) {
+            requestLog.finish(requestId, { status: 'failed', code: error?.code });
+            circuits.add(conversationId);
+            errors.set(conversationId, { code: 'CONTEXT_CHECK_FAILED', at: new Date(now()).toISOString(), conversationId });
+            throw error;
+          } finally { active.delete(conversationId); }
+        } else if (operation === 'sync') {
           if (typeof gemini.requestContextSync !== 'function') throw fault('MAPPING_NOT_FOUND', 409);
           gemini.requestContextSync({ ...query, geminiConversationId });
         } else gemini.clearContinuations?.(query);
@@ -688,8 +714,9 @@ export async function createHost({
         });
         return state({ conversationId: input.conversationId ?? null });
       },
-      async resetMapping(input) { return changeMapping(input, false); },
-      async syncContext(input) { return changeMapping(input, true); },
+      async resetMapping(input) { return changeMapping(input, 'reset'); },
+      async syncContext(input) { return changeMapping(input, 'sync'); },
+      async checkContext(input) { return changeMapping(input, 'check'); },
       async retry({ conversationId = null } = {}) {
         if (conversationId !== null) conversationId = cidValue(conversationId);
         await serialize(async () => {
@@ -707,6 +734,12 @@ export async function createHost({
             gemini.retryContinuations?.({ accountId: defaultBinding.accountId,
               ...(conversationId ? { conversationId } : {}) });
             await gemini.flushContinuations?.();
+            if (conversationId) {
+              const mapping = gemini.getMapping?.({ ...defaultBinding, conversationId });
+              if (mapping?.status === 'blocked' && !mapping.syncPending && !mapping.canAutoCheckContext) {
+                throw fault('CONTEXT_SYNC_REQUIRED', 409);
+              }
+            }
           }
           circuits.clear();
           errors.clear();
@@ -803,6 +836,7 @@ export async function createHost({
       close() {
         if (closePromise) return closePromise;
         closing = true;
+        for (const item of active.values()) if (item.contextCheck) item.controller.abort();
         gemini.revokePendingContinuations?.();
         closePromise = (async () => {
           let storageStatus = 'saved';

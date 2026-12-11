@@ -56,6 +56,8 @@ const errors = {
   CONTINUATION_STALE_HANDLE: 'Gemini 续接已失效，本次已停止，不会自动全量重建。请手动同步上下文或取消映射。',
   CONTINUATION_BUSY: '同一 Gemini 会话仍在请求中，请等待完成。',
   CONTEXT_SYNC_REQUIRED: '无法确认安全续接，本次未发送全量上下文。请手动同步上下文或取消映射。',
+  CONTEXT_CHECK_FAILED: '远端上下文回执未确认。请手动检查或重新同步。',
+  CONTEXT_CHECK_UNAVAILABLE: '这条映射没有可用于检查的同步回执。',
   UNSUPPORTED_MEDIA_CONTINUATION: '当前媒体无法确认续接，本次未自动初始化。请手动同步上下文。',
   CONTINUATION_CAPACITY: '本地会话映射容量已满，已停止新建，不会自动丢弃已有映射。',
   CONTINUATION_STORAGE_INVALID: '本地映射记录校验失败，已停止，未自动全量初始化。',

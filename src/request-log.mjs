@@ -28,6 +28,7 @@ const PUBLIC_CODES = new Set(`
   ADMIN_PRELOAD_UNAVAILABLE CONTINUATION_BUSY CONTINUATION_STALE_HANDLE
   MAPPING_SELECTION_CHANGED MAPPING_CHANGED MAPPING_NOT_FOUND
   CONTEXT_SYNC_REQUIRED UNSUPPORTED_MEDIA_CONTINUATION CONTINUATION_CAPACITY
+  CONTEXT_CHECK_FAILED CONTEXT_CHECK_UNAVAILABLE
   CONTEXT_CHECKPOINT_LIMIT CONTINUATION_STORAGE_INVALID CONTINUATION_STORAGE_FAILED
   NATIVE_QUOTA_EXHAUSTED NATIVE_QUOTA_INSUFFICIENT NATIVE_RATE_LIMITED
   NATIVE_PERMISSION_OR_AUTH NATIVE_CREDENTIAL_REQUIRED NATIVE_AUTH_FAILED ACCOUNT_LOGIN_REQUIRED
@@ -41,8 +42,10 @@ const identifier = value => typeof value === 'string' && value.length > 0 && val
   && !/[\u0000-\u001f\u007f]/.test(value);
 const oneOf = values => value => values.includes(value);
 const metricValidators = {
-  mode: oneOf(['full', 'continued', 'resynced']),
-  reason: oneOf(['first_request', 'matched_history', 'manual_sync', 'no_host_session']),
+  mode: oneOf(['full', 'continued', 'resynced', 'context_check']),
+  reason: oneOf(['first_request', 'matched_history', 'manual_sync', 'no_host_session', 'receipt_check']),
+  contextSyncPromptBytes: value => bounded(value, MAX_BYTES),
+  contextCheckPromptBytes: value => bounded(value, MAX_BYTES),
   fullPromptBytes: value => bounded(value, MAX_BYTES),
   sentPromptBytes: value => bounded(value, MAX_BYTES),
   hostBytes: value => bounded(value, MAX_BYTES),

@@ -423,7 +423,7 @@ test('host mapping preserves the same remote ID after long idle time without exp
 });
 
 test('real host reset makes the next generation send complete context while another CID continues incrementally', async t => {
-  const turns = [], gemini = createGemini({ getAccessToken: async () => 'fixture', provider: { async runTurn(a, request, delta, options) {
+  const turns = [], gemini = createGemini({ stageContext: false, getAccessToken: async () => 'fixture', provider: { async runTurn(a, request, delta, options) {
     turns.push({ request, options });
     return { model, resolvedModeCategory: 3, thinkingLevel: 2, attribution: 'Used 4 Neon High model',
       content: JSON.stringify({ role: 'assistant', content: 'accepted answer' }), calls: [],
@@ -665,6 +665,42 @@ test('allow retry never discards completed session mappings or authorizes a new 
   assert.deepEqual(removed, []);
 });
 
+test('retry does not report success or clear the circuit when first initialization has no checkpoint', async t => {
+  const f = await fixture(t, { gemini: {
+    getMapping: () => ({ status: 'blocked', blockedReason: 'request_failed', geminiConversationId: null }),
+    async generate() { throw Object.assign(Error('aborted'), { code: 'NATIVE_TURN_ABORTED' }); },
+  } });
+  await f.select();
+  await f.host.mode({ enabled: true, conversationId: C1 });
+  await f.post(f.envelope(C1));
+  await assert.rejects(f.host.retry({ conversationId: C1 }), { code: 'CONTEXT_SYNC_REQUIRED' });
+  assert.equal((await f.host.state({ conversationId: C1 })).lastError.code, 'NATIVE_TURN_ABORTED');
+  const response = await f.post(f.envelope(C1));
+  assert.equal(response.status, 409);
+  assert.equal((await response.json()).error.causeCode, 'NATIVE_TURN_ABORTED');
+});
+
+test('manual context check is scoped to the saved mapping and logged without advancing progress', async t => {
+  const queries = [];
+  const f = await fixture(t, { gemini: {
+    getMapping: () => ({ status: 'mapped', canCheckContext: true, geminiConversationId: 'receipt-remote', syncVersion: 2 }),
+    async checkContext({ onRequestMetrics, signal, ...scope }) {
+      queries.push(scope);
+      assert.equal(signal.aborted, false);
+      onRequestMetrics({ mode: 'context_check', reason: 'receipt_check', providerAttempts: 1, sentPromptBytes: 152 });
+    },
+  } });
+  await f.select();
+  const input = { accountId: A, conversationId: C1, model, thinking: 2, geminiConversationId: 'receipt-remote' };
+  await assert.rejects(f.host.checkContext({ ...input, geminiConversationId: 'different' }), { code: 'MAPPING_CHANGED' });
+  assert.equal(queries.length, 0);
+  const state = await f.host.checkContext(input);
+  assert.deepEqual(queries, [{ accountId: A, conversationId: C1, model, thinking: 2 }]);
+  assert.equal(state.mapping.syncVersion, 2);
+  assert.equal(state.requestLog[0].mode, 'context_check');
+  assert.equal(state.requestLog[0].sentPromptBytes, 152);
+});
+
 test('shutdown restores routing and releases ownership even if checkpoint flush fails', async t => {
   let fail = false, closed = 0;
   const f = await fixture(t, { accounts: { async close() { closed++; } },
@@ -732,7 +768,7 @@ test('blocked before provider is visible as a no-send request record', async t =
 test('real host queues latest full sync to the same Gemini CID and subsequent requests return to delta', async t => {
   let now = 100;
   const turns = [], store = new ContinuationStore({ now: () => now });
-  const gemini = createGemini({ getAccessToken: async () => 'fixture', continuationStore: store,
+  const gemini = createGemini({ stageContext: false, getAccessToken: async () => 'fixture', continuationStore: store,
     provider: { async runTurn(accountId, request, delta, options) {
       turns.push({ request, options });
       return { model, resolvedModeCategory: 3, thinkingLevel: 2, attribution: 'Used 4 Neon High model',

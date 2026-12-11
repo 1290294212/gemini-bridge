@@ -49,9 +49,66 @@ const complete = (message = { role: 'assistant', content: 'Done.' }, overrides =
 function fake(result = complete()) {
   const seen = [];
   const provider = { async runTurn(...input) { seen.push(input); return result; } };
-  return { seen, gemini: createGemini({ getAccessToken: async () => 'injected-fixture-token', provider }) };
+  return { seen, gemini: createGemini({ stageContext: false, getAccessToken: async () => 'injected-fixture-token', provider }) };
 }
 const sessionHandle = () => ({ conversationId: 'private-remote-conversation', bytes: Buffer.from('private-opaque-handle') });
+test('initial receipt survives cancellation, then a short check resumes without replay', async () => {
+  const phases = [], input = body(), controller = new AbortController();
+  const options = { conversationId: 'receipt-host', signal: controller.signal };
+  let receipt;
+  const gemini = createGemini({ getAccessToken: async () => 'fixture', provider: {
+    async runTurn(accountId, request, onDelta, context) {
+      const messages = context.wireMessages ?? request.messages;
+      const text = messages[0].content;
+      phases.push(text);
+      if (phases.length === 1) {
+        receipt = text.match(/CONTEXT_RECEIPT=([0-9a-f]{32})/)?.[1];
+        assert.ok(receipt && text.includes('first task'));
+        return complete(undefined, { content: receipt, continuationHandle: sessionHandle() });
+      }
+      assert.equal(context.continuation.expectedConvId, sessionHandle().conversationId);
+      assert.ok(!text.includes('first task') && !text.includes(receipt));
+      if (phases.length === 2) controller.abort();
+      if (phases.length === 3) return complete(undefined, { content: receipt, continuationHandle: sessionHandle() });
+      return complete(undefined, { continuationHandle: sessionHandle() });
+    },
+  } });
+  await assert.rejects(gemini.generate('account-one', input, options), { code: 'NATIVE_TURN_ABORTED' });
+  const mapping = gemini.getMapping({ accountId: 'account-one', conversationId: options.conversationId });
+  assert.equal(mapping.syncVersion, 1);
+  assert.equal(mapping.syncedMessageCount, input.contents.length);
+  assert.equal(mapping.canCheckContext, true);
+  const next = structuredClone(input);
+  next.contents.push({ role: 'user', parts: [{ text: 'resume the synthetic task' }] });
+  const result = await gemini.generate('account-one', next, { conversationId: options.conversationId });
+  assert.equal(result.session.mode, 'continued');
+  assert.equal(phases.length, 4);
+  assert.match(phases[2], /receipt/i);
+  assert.match(phases[3], /resume the synthetic task/);
+});
+test('a wrong receipt blocks recovery without another automatic query or full replay', async () => {
+  const input = body(), controller = new AbortController();
+  const options = { conversationId: 'wrong-receipt' };
+  let calls = 0;
+  const gemini = createGemini({ getAccessToken: async () => 'fixture', provider: { async runTurn(account, request) {
+    calls++;
+    if (calls === 1) {
+      const receipt = request.messages[0].content.match(/CONTEXT_RECEIPT=([0-9a-f]{32})/)[1];
+      return complete(undefined, { content: receipt, continuationHandle: sessionHandle() });
+    }
+    if (calls === 2) controller.abort();
+    return complete(undefined, { content: 'UNKNOWN', continuationHandle: sessionHandle() });
+  } } });
+  await assert.rejects(gemini.generate('account-one', input, { ...options, signal: controller.signal }), { code: 'NATIVE_TURN_ABORTED' });
+  await assert.rejects(gemini.generate('account-one', input, options), { code: 'CONTEXT_CHECK_FAILED' });
+  await assert.rejects(gemini.generate('account-one', input, options), { code: 'CONTEXT_SYNC_REQUIRED' });
+  assert.equal(calls, 3);
+  const mapping = gemini.getMapping({ accountId: 'account-one', ...options });
+  assert.equal(mapping.syncVersion, 1);
+  assert.equal(mapping.blockedReason, 'context_check_failed');
+  assert.equal(mapping.canCheckContext, true);
+  assert.equal(mapping.canAutoCheckContext, false);
+});
 const followedBy = (input, response, text = 'Continue without repeating the original history.') => ({
   ...structuredClone(input), contents: [...structuredClone(input.contents),
     structuredClone(response.candidates[0].content), { role: 'user', parts: [{ text }] }],
@@ -76,7 +133,7 @@ test('same host conversation continues with only new contents and captures fresh
 });
 test('changing explicit model and thinking uses the same remote ID and sends only a delta', async () => {
   const seen = [], modes = [3, 8], levels = [2, 1], models = ['gemini-neon', 'gemini-carbon'];
-  const gemini = createGemini({ getAccessToken: async () => 'fixture', provider: { async runTurn(...request) {
+  const gemini = createGemini({ stageContext: false, getAccessToken: async () => 'fixture', provider: { async runTurn(...request) {
     const index = seen.push(request) - 1;
     return complete(undefined, {
       continuationHandle: sessionHandle(), model: models[index], resolvedModeCategory: modes[index],
@@ -102,7 +159,7 @@ test('invalid assistant JSON blocks replay until explicit sync authorizes a fres
     seen.push(args);
     return complete(undefined, { continuationHandle: sessionHandle(), ...(seen.length === 1 ? { content: 'invalid JSON' } : {}) });
   } };
-  const gemini = createGemini({ getAccessToken: async () => 'fixture', provider }), input = body();
+  const gemini = createGemini({ stageContext: false, getAccessToken: async () => 'fixture', provider }), input = body();
   await assert.rejects(gemini.generate('a', input, { conversationId: 'host-one' }), code('INVALID_TOOL_JSON'));
   assert.equal(seen[0][3].captureContinuation, true);
   const query = { accountId: 'a', conversationId: 'host-one', geminiConversationId: null };
@@ -123,7 +180,7 @@ test('failed delta blocks retries and explicit sync recovers the existing remote
     if (seen.length === 2) throw Object.assign(new Error('private stale cursor'), { code: 'CONTINUATION_STALE_HANDLE' });
     return complete(undefined, { continuationHandle: sessionHandle() });
   } };
-  const gemini = createGemini({ getAccessToken: async () => 'fixture', provider }), input = body(), options = { conversationId: 'host-one' };
+  const gemini = createGemini({ stageContext: false, getAccessToken: async () => 'fixture', provider }), input = body(), options = { conversationId: 'host-one' };
   const first = await gemini.generate('a', input, options), next = followedBy(input, first.response);
   await assert.rejects(gemini.generate('a', next, options), code('CONTINUATION_STALE_HANDLE'));
   assert.equal(seen.length, 2);
@@ -174,7 +231,7 @@ test('uncertain failed requests never silently authorize a complete replay on re
     if (seen.length === 2) throw Object.assign(Error('fixture-timeout'), { code: 'NATIVE_TURN_TIMEOUT' });
     return complete(undefined, { continuationHandle: sessionHandle() });
   } };
-  const gemini = createGemini({ getAccessToken: async () => 'fixture', provider }), input = body(),
+  const gemini = createGemini({ stageContext: false, getAccessToken: async () => 'fixture', provider }), input = body(),
     options = { conversationId: 'failure-cost-guard' }, query = { accountId: 'a', ...options,
       model: 'gemini-neon', thinking: 2, geminiConversationId: 'private-remote-conversation' };
   const first = await gemini.generate('a', input, options), latest = followedBy(input, first.response);
@@ -191,7 +248,7 @@ test('uncertain failed requests never silently authorize a complete replay on re
 test('durable checkpoints are flushed before generation and persistence failure makes no request', async () => {
   const order = [], store = new (await import('../src/continuation.mjs')).ContinuationStore();
   store.flush = async () => { order.push('flush'); };
-  const gemini = createGemini({ getAccessToken: async () => 'fixture', continuationStore: store,
+  const gemini = createGemini({ stageContext: false, getAccessToken: async () => 'fixture', continuationStore: store,
     provider: { async runTurn() { order.push('generate'); return complete(undefined, { continuationHandle: sessionHandle() }); } } });
   await gemini.generate('a', body(), { conversationId: 'durable-order' });
   assert.deepEqual(order, ['flush', 'generate', 'flush']);
@@ -503,7 +560,7 @@ test('passes cancellation to the provider and rejects aborted output', async () 
     active.abort();
     return complete();
   } };
-  const live = createGemini({ getAccessToken: async () => 'fixture', provider });
+  const live = createGemini({ stageContext: false, getAccessToken: async () => 'fixture', provider });
   await assert.rejects(live.generate('a', body(), { signal: active.signal }), code('NATIVE_TURN_ABORTED'));
 });
 
@@ -575,7 +632,7 @@ test('provider failures expose only safe error code, status, and native evidence
     error.stack = secret;
     throw error;
   } };
-  const gemini = createGemini({ getAccessToken: async () => 'fixture', provider });
+  const gemini = createGemini({ stageContext: false, getAccessToken: async () => 'fixture', provider });
   await assert.rejects(gemini.generate('a', body()), error => {
     assert.equal(error.code, 'NATIVE_TURN_TIMEOUT');
     assert.equal(error.status, 504);
@@ -595,7 +652,7 @@ test('provider error metadata cannot carry arbitrary upstream strings', async ()
       code: 'private failure detail', status: 'private failure detail',
     });
   } };
-  const gemini = createGemini({ getAccessToken: async () => 'fixture', provider });
+  const gemini = createGemini({ stageContext: false, getAccessToken: async () => 'fixture', provider });
   await assert.rejects(gemini.generate('a', body()), error => {
     assert.equal(error.code, 'NATIVE_TURN_FAILED');
     assert.equal(error.status, 502);
@@ -633,7 +690,7 @@ async function wireFixture({ text = JSON.stringify({ role: 'assistant', content:
     ...(fallback === undefined ? [] : [v(11, fallback)]),
     ...(downgradeReason === undefined ? [] : [v(31, downgradeReason)]),
   ])));
-  const gemini = createGemini({
+  const gemini = createGemini({ stageContext: false,
     timeoutMs,
     async getAccessToken(accountId) { seen.tokens.push(accountId); return 'synthetic-fixture-token'; },
     async uploadImages(token, images) {
@@ -839,7 +896,7 @@ test('safe adapter failures preserve only the known JSON parser reason', async (
     assert.ok(!JSON.stringify(error).includes('bad'));
     return true;
   });
-  const hostile = createGemini({ getAccessToken: async () => 'fixture', provider: { async runTurn() {
+  const hostile = createGemini({ stageContext: false, getAccessToken: async () => 'fixture', provider: { async runTurn() {
     throw Object.assign(Error('private-model-output'), { code: 'INVALID_TOOL_JSON',
       toolProtocolReason: 'private-model-output', nativeEvidence: { wireEnded: false } });
   } } });
@@ -855,7 +912,7 @@ test('request observer uses final transport prompt bytes after provider processi
     options.nativeDiagnostic.event('peer_headers', { httpStatus: 200 });
     return complete();
   } };
-  const gemini = createGemini({ getAccessToken: async () => 'fixture', provider });
+  const gemini = createGemini({ stageContext: false, getAccessToken: async () => 'fixture', provider });
   await gemini.generate('a', body(), { onRequestMetrics: event => events.push(event) });
   const metrics = Object.assign({}, ...events);
   assert.equal(metrics.sentPromptBytes, 486);
@@ -912,7 +969,7 @@ test('mapping adapter exposes safe state and exact reset sends full context whil
 test('revoking pending adapter tickets prevents a late provider reply resurrecting its cursor', async () => {
   let release, entered, calls = 0;
   const ready = new Promise(resolve => { entered = resolve; }), gate = new Promise(resolve => { release = resolve; });
-  const gemini = createGemini({ getAccessToken: async () => 'fixture', provider: { async runTurn() {
+  const gemini = createGemini({ stageContext: false, getAccessToken: async () => 'fixture', provider: { async runTurn() {
     calls++; entered(); await gate; return complete(undefined, { continuationHandle: sessionHandle() });
   } } });
   assert.equal(typeof gemini.revokePendingContinuations, 'function');
@@ -1002,7 +1059,7 @@ test('actual native transport receives same-conversation full resync and returns
 test('failed or rejected manual sync never advances successful metadata or retries the request', async () => {
   for (const failure of ['transport', 'incomplete', 'downgrade', 'schema']) {
     let calls = 0;
-    const gemini = createGemini({ getAccessToken: async () => 'fixture', provider: { async runTurn() {
+    const gemini = createGemini({ stageContext: false, getAccessToken: async () => 'fixture', provider: { async runTurn() {
       calls++;
       if (calls === 2 && failure === 'transport') throw Object.assign(Error('fixture'), { code: 'NATIVE_TURN_FAILED' });
       return complete(undefined, { continuationHandle: sessionHandle(), ...(calls === 2 ? {
@@ -1055,7 +1112,7 @@ test('actual native resync rejects a different remote ID before committing succe
 test('validated manual sync without a valid refreshed handle records progress but requires explicit recovery', async () => {
   for (const invalidHandle of [null, { ...sessionHandle(), conversationId: 'wrong-remote' }]) {
     let calls = 0;
-    const gemini = createGemini({ getAccessToken: async () => 'fixture', provider: { async runTurn() {
+    const gemini = createGemini({ stageContext: false, getAccessToken: async () => 'fixture', provider: { async runTurn() {
       return complete(undefined, { continuationHandle: ++calls === 2 ? invalidHandle : sessionHandle() });
     } } });
     const input = body(), query = { accountId: 'a', conversationId: 'host-one', model: 'gemini-neon', thinking: 2,

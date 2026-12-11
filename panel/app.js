@@ -85,6 +85,12 @@ function canResetMapping() {
     && (mapping.status === 'blocked' || typeof mapping.geminiConversationId === 'string' && mapping.geminiConversationId.length > 0);
 }
 
+function needsRecoverySync(mapping) {
+  return mapping?.status === 'blocked'
+    && !mapping.canCheckContext
+    && (!mapping.geminiConversationId || !['request_failed', 'history_changed'].includes(mapping.blockedReason));
+}
+
 function renderEditor() {
   $('selection-form').hidden = !selectionExpanded;
   $('edit-selection').setAttribute('aria-expanded', String(selectionExpanded));
@@ -105,9 +111,9 @@ function renderRequestLog() {
   const duration = value => Number.isFinite(value) ? `${number(value)} ms` : '未测得';
   const pair = (left, right) => `${number(left)} / ${number(right)}`;
   const checked = value => value === true ? '通过' : value === false ? '未通过' : '未测得';
-  const modes = { full: '首次初始化', continued: '增量续接', resynced: '手动全量同步' };
+  const modes = { full: '首次初始化', continued: '增量续接', resynced: '手动全量同步', context_check: '远端上下文检查' };
   const reasons = { first_request: '首次建立映射', matched_history: '沿用已确认历史',
-    manual_sync: '用户安排同步', no_host_session: '宿主未提供会话 ID' };
+    manual_sync: '用户安排同步', no_host_session: '宿主未提供会话 ID', receipt_check: '核对已保存的同步回执' };
   const statuses = { running: '请求中', succeeded: '成功', failed: '失败', blocked: '已拦截' };
   const identityFailures = { mode_mismatch: '模型模式不符', attribution_mismatch: '归属模型不符',
     fallback: '上游启用回退', provider_reason: '上游报告降级', missing_identity: '缺少身份信息' };
@@ -143,6 +149,8 @@ function renderRequestLog() {
       ['同步版本', record.syncVersion ? `v${record.syncVersion}` : '未测得'],
     ];
     if (record.code) fields.push(['错误代码', record.code]);
+    if (record.contextSyncPromptBytes != null) fields.push(['同步提示文本', bytes(record.contextSyncPromptBytes)]);
+    if (record.contextCheckPromptBytes != null) fields.push(['检查提示文本', bytes(record.contextCheckPromptBytes)]);
     if (record.toolProtocolReason) fields.push(['格式错误原因', record.toolProtocolReason]);
     for (const [label, value] of fields) {
       const row = document.createElement('div'), term = document.createElement('dt'), description = document.createElement('dd');
@@ -191,6 +199,8 @@ function renderMapping() {
   $('mapping-help').textContent = !conversationId ? '在 Antigravity 会话中打开面板后查看映射。'
     : !saved ? '先保存接管账号和模型，发送时建立对应映射。'
     : mapping?.syncPending ? '下次发送时完整同步最新上下文，成功后恢复增量。'
+    : mapping?.canAutoCheckContext ? '下次发送可先检查远端回执，再从已确认进度继续。'
+    : mapping?.blockedReason === 'context_check_failed' ? '远端回执未确认。可手动再检查一次，或选择重新同步。'
     : mapping?.status === 'mapped' ? '历史匹配时只发送增量。怀疑上下文缺失时，可手动安排同步。'
     : mapping?.status === 'busy' ? '当前请求处理中，完成后更新映射。'
     : mapping?.status === 'blocked' ? '无法确认安全续接，不会自动发送全量上下文。请手动同步上下文，或取消映射后新建会话。'
@@ -280,7 +290,11 @@ function renderBanners() {
     const errCid = state.lastError.conversationId;
     const cidNote = errCid && errCid !== conversationId ? ` · 会话 ${errCid.slice(0, 8)}` : '';
     const countNote = state.circuitCount > 1 ? `（共 ${state.circuitCount} 个会话待重试）` : '';
-    $('circuit-message').textContent = humanError(errCode) + errTime + cidNote + countNote;
+    const mapping = currentMapping();
+    const detail = needsRecoverySync(mapping) && !mapping.geminiConversationId && !mapping.syncVersion
+      ? '首次初始化未完成。点击「重新同步」后，下一次发送将完整同步一次。'
+      : humanError(errCode);
+    $('circuit-message').textContent = detail + errTime + cidNote + countNote;
   }
   const showBusy = state.enabled && state.host.status !== 'idle';
   $('busy-banner').hidden = !showBusy;
@@ -312,8 +326,12 @@ function renderButtons() {
   $('add-account').disabled = working;
   $('cancel').hidden = !state.enabled || state.host.status === 'idle';
   $('cancel').disabled = working || !saved;
-  $('retry').hidden = !state.lastError;
-  $('retry').disabled = working || !canSwitch;
+  const mapping = currentMapping(), needsSync = needsRecoverySync(mapping);
+  $('check-context').hidden = !mapping?.canCheckContext;
+  $('check-context').disabled = !canResetMapping() || !mapping?.canCheckContext;
+  $('retry').hidden = !state.lastError || mapping?.syncPending === true;
+  $('retry').textContent = needsSync ? '重新同步' : '允许重试';
+  $('retry').disabled = working || !canSwitch || (needsSync && (!canResetMapping() || mapping.syncPending));
   $('reset-mapping').disabled = !canResetMapping();
   $('sync-context').disabled = !canResetMapping() || currentMapping()?.syncPending === true;
   $('edit-selection').disabled = working || !canSwitch;
@@ -386,6 +404,10 @@ function renderState() {
     $('activity-origin').textContent = '请求已停止';
     $('activity-origin').className = 'badge badge-danger';
     $('activity').textContent = humanError(state.lastError.code || state.lastError.error?.code);
+  } else if (currentMapping()?.syncPending) {
+    $('activity-origin').textContent = '待同步';
+    $('activity-origin').className = 'badge badge-warn';
+    $('activity').textContent = '下次发送时完整同步一次，成功后恢复增量。';
   } else if (state.lastReply) {
     $('activity-origin').textContent = 'Gemini API';
     $('activity-origin').className = 'badge badge-ok';
@@ -658,7 +680,11 @@ $('mode-toggle').onclick = () => {
   action(() => api('/api/mode', { ...(conversationId ? { conversationId } : {}), enabled: !state.enabled }));
 };
 
-$('retry').onclick = () => action(() => api('/api/retry', { ...(conversationId ? { conversationId } : {}) }), '已允许重试，请在原聊天框继续发送消息。');
+$('retry').onclick = () => {
+  if (currentMapping()?.syncPending) return;
+  if (needsRecoverySync(currentMapping())) return queueContextSync();
+  return action(() => api('/api/retry', { ...(conversationId ? { conversationId } : {}) }), '已允许重试，请在原聊天框继续发送消息。');
+};
 $('cancel').onclick = () => action(() => api('/api/cancel', { ...(conversationId ? { conversationId } : {}) }), '已请求取消当前回合。');
 $('reset-mapping').onclick = () => {
   if (!canResetMapping()) return;
@@ -672,7 +698,7 @@ $('reset-mapping').onclick = () => {
     }
   }, '已取消当前映射，下次发送时新建 Gemini 会话并完整初始化。');
 };
-$('sync-context').onclick = () => {
+function queueContextSync() {
   if (!canResetMapping() || currentMapping()?.syncPending) return;
   const { accountId, conversationId, model, thinking, geminiConversationId } = currentMapping();
   return action(async () => {
@@ -680,6 +706,16 @@ $('sync-context').onclick = () => {
       await api('/api/mapping/sync', { accountId, conversationId, model, thinking, geminiConversationId });
     } catch (error) { await load(); throw error; }
   }, '已安排上下文同步。下次发送时同步最新完整上下文，随后恢复增量。');
+}
+$('sync-context').onclick = queueContextSync;
+$('check-context').onclick = () => {
+  const mapping = currentMapping();
+  if (!canResetMapping() || !mapping?.canCheckContext) return;
+  const { accountId, conversationId, model, thinking, geminiConversationId } = mapping;
+  return action(() => api('/api/mapping/check', { accountId, conversationId, model, thinking, geminiConversationId }),
+    mapping.blockedReason === 'history_changed'
+      ? '远端已确认保存过上下文。当前宿主历史仍需核对。'
+      : '已确认远端上下文回执，沿用本机已确认的同步进度。');
 };
 $('add-account').onclick = () => openLogin();
 
