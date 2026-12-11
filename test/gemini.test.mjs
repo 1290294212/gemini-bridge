@@ -583,3 +583,43 @@ test('strict native mode waits past upstream grace and uses the actual wire end'
   assert.equal(result.evidence.modelCompleted, true);
   assert.equal(seen.turns.length, 1);
 });
+
+test('mapping adapter exposes safe state and exact reset sends full context while retaining another CID', async () => {
+  const { gemini, seen } = fake(complete(undefined, { continuationHandle: sessionHandle() }));
+  assert.equal(typeof gemini.getMapping, 'function');
+  const input = body(), one = { conversationId: 'host-one', model: 'gemini-neon', thinking: 2 },
+    two = { ...one, conversationId: 'host-two' }, query = { accountId: 'a', ...one };
+  const first = await gemini.generate('a', input, one), other = await gemini.generate('a', input, two);
+  assert.equal(gemini.getMapping(query).geminiConversationId, 'private-remote-conversation');
+  gemini.clearContinuations(query);
+  assert.equal(gemini.getMapping(query).status, 'unmapped');
+  await gemini.generate('a', followedBy(input, first.response), one);
+  assert.equal(seen[2][3].continuation, undefined);
+  assert.equal(seen[2][3].wireMessages, undefined);
+  assert.match(seen[2][1].messages[0].content, /FULL SYSTEM/);
+  await gemini.generate('a', followedBy(input, other.response), two);
+  assert.ok(seen[3][3].continuation);
+});
+test('revoking pending adapter tickets prevents a late provider reply resurrecting its cursor', async () => {
+  let release, entered;
+  const ready = new Promise(resolve => { entered = resolve; }), gate = new Promise(resolve => { release = resolve; });
+  const gemini = createGemini({ getAccessToken: async () => 'fixture', provider: { async runTurn() {
+    entered(); await gate; return complete(undefined, { continuationHandle: sessionHandle() });
+  } } });
+  assert.equal(typeof gemini.revokePendingContinuations, 'function');
+  const query = { accountId: 'a', conversationId: 'host-one', model: 'gemini-neon', thinking: 2 };
+  const generating = gemini.generate('a', body(), query); await ready;
+  assert.equal(gemini.getMapping(query).status, 'busy');
+  gemini.revokePendingContinuations(); release();
+  assert.equal((await generating).session.reusable, false);
+  assert.equal(gemini.getMapping(query).status, 'unmapped');
+});
+
+test('preflight failure for one thinking level preserves a completed cursor for another level', async () => {
+  const { gemini, seen } = fake(complete(undefined, { continuationHandle: sessionHandle() }));
+  const input = body(), options = { conversationId: 'host-one' }, first = await gemini.generate('a', input, options);
+  const controller = new AbortController(); controller.abort();
+  await assert.rejects(gemini.generate('a', input, { ...options, thinking: 1, signal: controller.signal }));
+  await gemini.generate('a', followedBy(input, first.response), options);
+  assert.ok(seen[1][3].continuation);
+});

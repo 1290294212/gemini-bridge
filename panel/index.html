@@ -16,7 +16,7 @@
         <img class="mark" src="/logo.svg" alt="" width="26" height="26" aria-hidden="true">
         <div class="brand-title">
           <h1>Gemini Bridge for Antigravity</h1>
-          <span class="badge">v1.1.0</span>
+          <span class="badge">v1.2.0</span>
         </div>
       </div>
       <span id="session-id" class="session-pill" title="当前会话 ID"></span>
@@ -78,6 +78,38 @@
       <button id="tab-session" class="tab" role="tab" aria-selected="false" aria-controls="panel-session" tabindex="-1" type="button">接管配置</button>
     </div>
 
+    <div class="session-summary" aria-label="当前会话状态">
+      <section class="card activity-card" aria-labelledby="activity-title">
+        <div class="section-heading">
+          <h2 id="activity-title">最近响应</h2>
+          <span id="activity-origin" class="badge">尚无请求</span>
+        </div>
+        <p id="activity" class="muted">开启后，继续在 Antigravity 原聊天框发送消息。</p>
+      </section>
+
+      <section class="card mapping-card" aria-labelledby="mapping-title">
+        <div class="section-heading">
+          <h2 id="mapping-title">会话映射</h2>
+          <span id="mapping-status" class="badge" role="status">待建立</span>
+        </div>
+        <p id="mapping-account" class="mapping-account muted">尚未配置接管账号</p>
+        <dl class="mapping-details">
+          <div>
+            <dt>Antigravity 会话</dt>
+            <dd><code id="mapping-host-id">—</code></dd>
+          </div>
+          <div>
+            <dt>映射 Gemini 会话 ID</dt>
+            <dd><code id="mapping-id">—</code></dd>
+          </div>
+        </dl>
+        <p id="mapping-help" class="hint" aria-live="polite">下次发送时创建并完整初始化。</p>
+        <div class="mapping-actions">
+          <button id="reset-mapping" class="subtle" type="button" disabled>重新建立</button>
+        </div>
+      </section>
+    </div>
+
     <div id="panel-accounts" class="tab-panel" role="tabpanel" aria-labelledby="tab-accounts">
       <section class="card" aria-labelledby="accounts-title">
         <div class="section-heading">
@@ -129,13 +161,6 @@
         <p class="hint">保存并开启总开关后，后续所有新建与已有对话都将自动由 Gemini 接管。</p>
       </section>
 
-      <section class="card activity-card" aria-labelledby="activity-title">
-        <div class="section-heading">
-          <h2 id="activity-title">最近响应</h2>
-          <span id="activity-origin" class="badge">尚无请求</span>
-        </div>
-        <p id="activity" class="muted">开启后，继续在 Antigravity 原聊天框发送消息。</p>
-      </section>
     </div>
 
     <footer>授权完成后可关闭浏览器。日常使用无需 Gemini 网页或 App。</footer>

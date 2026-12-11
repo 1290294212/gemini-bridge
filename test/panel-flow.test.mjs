@@ -85,7 +85,7 @@ async function panel(initialOverrides = {}) {
     lastError: null,
     ...initialOverrides,
   };
-  let stateFails = false, loginResolve, statusResolve, delayedStatus = false;
+  let stateFails = false, loginResolve, statusResolve, delayedStatus = false, delayedState = false, stateResolve;
   const document = { hidden: false, getElementById: get, createElement: tag => new Element(tag), addEventListener() {} };
   const window = {
     sidecar: {
@@ -94,6 +94,11 @@ async function panel(initialOverrides = {}) {
         const body = JSON.parse(options.body);
         requests.push({ route, body });
         if (route === '/api/state' && stateFails) throw Object.assign(new Error(), { code: 'HOST_RPC_FAILED' });
+        if (route === '/api/state' && delayedState) {
+          delayedState = false;
+          const oldState = structuredClone(state);
+          return new Promise(resolve => { stateResolve = () => resolve({ ok: true, json: async () => oldState }); });
+        }
         if (route === '/api/account/login') return new Promise(resolve => { loginResolve = resolve; });
         if (route === '/api/account/login-status' && delayedStatus) {
           return new Promise(resolve => { statusResolve = resolve; });
@@ -104,6 +109,9 @@ async function panel(initialOverrides = {}) {
         }
         if (route === '/api/mode') {
           state.enabled = !!body.enabled;
+        }
+        if (route === '/api/mapping/reset') {
+          state.mapping = { ...state.mapping, status: 'unmapped', geminiConversationId: null, turns: 0, expiresAt: null };
         }
         return { ok: true, json: async () => route === '/api/state' ? structuredClone(state) : {} };
       },
@@ -128,6 +136,8 @@ async function panel(initialOverrides = {}) {
   return {
     get, state, timers, requests,
     failState() { stateFails = true; },
+    delayNextState() { delayedState = true; },
+    resolveState() { stateResolve(); },
     delayLoginStatus() { delayedStatus = true; },
     resolveLoginStatus() { statusResolve({ ok: true, json: async () => ({ status: 'cancelled' }) }); },
     resolveLogin(id = 'login-fixture') {
@@ -152,6 +162,71 @@ test('failed status polling invalidates old idle capability', async () => {
   assert.equal(page.get('mode-toggle').disabled, true);
   assert.equal(page.get('apply-selection').disabled, true);
   assert.match(page.get('host-status').textContent, /无法确认/);
+});
+
+const mapped = () => ({
+  accountId: 'account-fixture-a', conversationId: 'conversation-fixture', model: 'gemini-neon', thinking: 1,
+  status: 'mapped', geminiConversationId: 'synthetic-gemini-session-A', turns: 4,
+  expiresAt: '2026-12-11T04:00:00Z',
+});
+test('mapping card follows the saved account and host conversation across both tabs', async () => {
+  const page = await panel({ mapping: mapped() });
+  assert.equal(page.get('mapping-id').textContent, 'synthetic-gemini-session-A');
+  assert.equal(page.get('mapping-host-id').textContent, 'conversation-fixture');
+  assert.match(page.get('mapping-account').textContent, /本人账号 A/);
+  assert.equal(page.get('mapping-status').textContent, '已映射');
+  assert.equal(page.get('reset-mapping').disabled, false);
+  page.get('tab-session').onclick();
+  assert.equal(page.get('mapping-id').textContent, 'synthetic-gemini-session-A');
+  page.get('tab-accounts').onclick();
+  assert.equal(page.get('mapping-id').textContent, 'synthetic-gemini-session-A');
+  page.state.mapping = { ...mapped(), accountId: 'account-fixture-b' };
+  await [...page.timers.values()].find(timer => timer.delay === 3000).callback();
+  assert.equal(page.get('mapping-id').textContent, '—');
+  assert.equal(page.get('reset-mapping').disabled, true);
+});
+test('reset uses the exact current mapping snapshot and waits for next send to rebuild', async () => {
+  const page = await panel({ mapping: mapped() });
+  await page.get('reset-mapping').onclick();
+  const requests = page.requests.filter(request => request.route === '/api/mapping/reset');
+  assert.equal(requests.length, 1);
+  assert.deepEqual(requests[0].body, {
+    accountId: 'account-fixture-a', conversationId: 'conversation-fixture', model: 'gemini-neon',
+    thinking: 1, geminiConversationId: 'synthetic-gemini-session-A',
+  });
+  assert.equal(page.get('mapping-id').textContent, '—');
+  assert.equal(page.get('mapping-status').textContent, '待建立');
+  assert.match(page.get('mapping-help').textContent, /下次发送.*完整初始化/);
+  assert.match(page.get('notice-text').textContent, /下次发送/);
+  assert.equal(page.get('reset-mapping').disabled, true);
+  assert.ok(!page.requests.some(request => /generate|send-message/.test(request.route)));
+});
+test('reset is unavailable during busy or unknown state, draft configuration or missing scope', async () => {
+  for (const overrides of [
+    { host: { status: 'busy', canSwitch: false } },
+    { host: { status: 'unknown', canSwitch: false } },
+    { mapping: { ...mapped(), status: 'busy' } },
+    { binding: null },
+    { conversationId: null },
+  ]) {
+    const page = await panel({ mapping: mapped(), ...overrides });
+    assert.equal(page.get('reset-mapping').disabled, true);
+    await page.get('reset-mapping').onclick();
+    assert.equal(page.requests.filter(request => request.route === '/api/mapping/reset').length, 0);
+  }
+  const page = await panel({ mapping: mapped() });
+  page.get('model').value = 'gemini-hydrogen';
+  page.get('model').onchange();
+  assert.equal(page.get('reset-mapping').disabled, true);
+});
+test('a late pre-reset poll cannot restore a discarded mapping in the panel', async () => {
+  const page = await panel({ mapping: mapped() });
+  page.delayNextState();
+  const stalePoll = [...page.timers.values()].find(timer => timer.delay === 3000).callback();
+  await page.get('reset-mapping').onclick();
+  page.resolveState(); await stalePoll;
+  assert.equal(page.get('mapping-id').textContent, '—');
+  assert.equal(page.get('reset-mapping').disabled, true);
 });
 
 test('a late status from cancelled OAuth cannot overwrite a newer login', async () => {

@@ -178,3 +178,43 @@ test('media bypass does not reuse or retain a continuation', () => {
   assert.equal(store.commit(ticket, { handle: handle(), assistant }), false);
   assert.equal(store.begin(next(request)).mode, 'full');
 });
+
+test('mapping lookup is exact, safe, read only and hides expired or exhausted cursors', () => {
+  let now = 0;
+  const store = new ContinuationStore({ now: () => now, idleTtlMs: 10, maxAgeMs: 15, maxTurns: 2 });
+  const base = input(), query = { accountId: base.accountId, conversationId: base.conversationId,
+    model: base.model, thinking: base.thinking };
+  assert.equal(typeof store.getMapping, 'function');
+  assert.deepEqual(store.getMapping(query), { ...query, status: 'unmapped', geminiConversationId: null, turns: 0, expiresAt: null });
+  const request = seed(store, base);
+  const mapped = { ...query, status: 'mapped', geminiConversationId: 'remote-one', turns: 1,
+    expiresAt: new Date(10).toISOString() };
+  assert.deepEqual(store.getMapping(query), mapped);
+  now = 9; assert.deepEqual(store.getMapping(query), mapped);
+  now = 10; assert.equal(store.getMapping(query).status, 'unmapped');
+  assert.equal(store.getMapping(query).geminiConversationId, null);
+  assert.equal(store.begin(request).mode, 'full');
+  store.clear(); now = 0;
+  const nextRequest = seed(store, base), ticket = store.begin(nextRequest);
+  assert.equal(store.getMapping(query).status, 'busy');
+  assert.equal(store.getMapping(query).geminiConversationId, 'remote-one');
+  assert.ok(!JSON.stringify(store.getMapping(query)).includes('opaque'));
+  store.commit(ticket, { handle: handle(), assistant });
+  assert.equal(store.getMapping(query).status, 'unmapped');
+});
+test('precise invalidation preserves other model/thinking cursors and pending revocation preserves completed mappings', () => {
+  const store = new ContinuationStore(), base = input(), alternate = { ...input(), thinking: 2 };
+  const request = seed(store, base), other = seed(store, alternate);
+  store.invalidate({ accountId: base.accountId, conversationId: base.conversationId, model: base.model, thinking: 1 });
+  assert.equal(store.begin(request).mode, 'full');
+  const pending = store.begin(other);
+  assert.equal(pending.mode, 'continued');
+  const completed = input('completed'); seed(store, completed);
+  assert.equal(typeof store.revokePending, 'function');
+  store.revokePending();
+  assert.equal(store.commit(pending, { handle: handle(), assistant }), false);
+  assert.equal(store.begin(next(completed)).mode, 'continued');
+  const fresh = input('new'); store.begin(fresh);
+  assert.deepEqual(store.getMapping(fresh), { accountId: fresh.accountId, conversationId: fresh.conversationId,
+    model: fresh.model, thinking: fresh.thinking, status: 'busy', geminiConversationId: null, turns: 0, expiresAt: null });
+});

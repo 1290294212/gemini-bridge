@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import http2 from 'node:http2';
 import { createHost, publicError } from '../src/host.mjs';
+import { ContinuationStore } from '../src/continuation.mjs';
+import { createGemini } from '../src/gemini.mjs';
 import { createRpc, stringField, decodeSummaries, decodeStatus } from '../src/rpc.mjs';
 import { lengthDelimited, varintField } from '../vendor/gemini-app2api/native-wire/protobuf.mjs';
 const C1='11111111-1111-4111-8111-111111111111', C2='22222222-2222-4222-8222-222222222222';
@@ -68,14 +70,16 @@ test('forwards the trusted CID and exposes only safe continuation metadata', asy
   assert.ok(!JSON.stringify(state).includes('SECRET'));
   assert.ok(!JSON.stringify(state).includes('PRIVATE-REMOTE'));
 });
-test('lifecycle changes revoke cursors including default changes during an active turn', async t => {
-  const revoked = [];
-  const f = await fixture(t, { gemini: { clearContinuations: filter => revoked.push(filter) } });
+test('lifecycle changes preserve completed cursors and revoke pending tickets including during an active turn', async t => {
+  const revoked = [], pendingRevoked = [];
+  const f = await fixture(t, { gemini: { clearContinuations: filter => revoked.push(filter),
+    revokePendingContinuations: () => pendingRevoked.push(true) } });
   await f.select(); await f.host.mode({ enabled: true, conversationId: C1 });
   revoked.length = 0;
   f.statuses.set(C1, 2);
   await f.host.setDefault({ accountId: B, model, thinking: 2 });
-  assert.ok(revoked.some(filter => filter === undefined));
+  assert.equal(revoked.length, 0);
+  assert.equal(pendingRevoked.length, 3);
   f.statuses.set(C1, 1);
   await f.post(f.envelope(C1));
   revoked.length = 0;
@@ -280,4 +284,209 @@ test('cross-conversation failure circuit is visible from another panel session a
   const retried=await f.host.retry({conversationId:C1});
   assert.equal(retried.lastError,null);assert.equal(retried.circuitCount,0);
   assert.equal((await f.post(f.envelope(C2))).status,200);
+});
+
+function mappingFixture() {
+  const store = new ContinuationStore();
+  const query = (conversationId = C1, accountId = A, thinking = 2) => ({ accountId, conversationId, model, thinking });
+  const seed = (q = query(), remote = 'remote-one') => {
+    const ticket = store.begin({ ...q, hostContext: { contents: [{ role: 'user', parts: [{ text: 'synthetic context' }] }] } });
+    store.commit(ticket, { handle: { conversationId: remote, bytes: Buffer.from('opaque-secret') },
+      assistant: { role: 'model', parts: [{ text: 'accepted' }] } });
+  };
+  return { store, query, seed, gemini: { getMapping: q => store.getMapping(q),
+    clearContinuations: q => store.invalidate(q), revokePendingContinuations: () => store.revokePending() } };
+}
+test('state mapping requires saved binding and current CID and reports only that exact safe cursor', async t => {
+  const m = mappingFixture(), f = await fixture(t, { gemini: m.gemini });
+  assert.equal((await f.host.state({ conversationId: C1 })).mapping, null);
+  await f.select(); m.seed(); m.seed(m.query(C2), 'remote-two'); m.seed(m.query(C1, B), 'remote-account-b');
+  assert.equal((await f.host.state()).mapping, null);
+  assert.deepEqual((await f.host.state({ conversationId: C1 })).mapping, m.store.getMapping(m.query()));
+  assert.equal((await f.host.state({ conversationId: C2 })).mapping.geminiConversationId, 'remote-two');
+  await f.select(C1, B);
+  assert.equal((await f.host.state({ conversationId: C1 })).mapping.geminiConversationId, 'remote-account-b');
+  await f.select(C1, A);
+  assert.equal((await f.host.state({ conversationId: C1 })).mapping.geminiConversationId, 'remote-one');
+  await f.host.mode({ enabled: true, conversationId: C1 });
+  await f.host.mode({ enabled: false, conversationId: C1 });
+  assert.equal((await f.host.state({ conversationId: C1 })).mapping.status, 'mapped');
+  assert.ok(!JSON.stringify((await f.host.state({ conversationId: C1 })).mapping).includes('opaque-secret'));
+});
+test('reset rejects stale snapshots and clears only exact mapping without generating', async t => {
+  const m = mappingFixture(), f = await fixture(t, { gemini: m.gemini });
+  await f.select(); m.seed(); m.seed(m.query(C2), 'remote-two'); m.seed(m.query(C1, B), 'remote-b');
+  m.seed(m.query(C1, A, 1), 'remote-thinking');
+  assert.equal(typeof f.host.resetMapping, 'function');
+  const snapshot = { ...m.query(), geminiConversationId: 'remote-one' };
+  await assert.rejects(f.host.resetMapping({ ...snapshot, geminiConversationId: 'old-remote' }), { code: 'MAPPING_CHANGED', status: 409 });
+  await f.select(C1, B);
+  await assert.rejects(f.host.resetMapping(snapshot), { code: 'MAPPING_SELECTION_CHANGED', status: 409 });
+  await f.select();
+  const state = await f.host.resetMapping(snapshot);
+  assert.equal(state.mapping.status, 'unmapped'); assert.equal(f.calls.length, 0);
+  for (const q of [m.query(C2), m.query(C1, B), m.query(C1, A, 1)]) assert.equal(m.store.getMapping(q).status, 'mapped');
+  await assert.rejects(f.host.resetMapping(snapshot), { code: 'MAPPING_NOT_FOUND', status: 409 });
+});
+test('reset fails closed on busy or unknown current host and on malformed selection', async t => {
+  const m = mappingFixture(), f = await fixture(t, { gemini: m.gemini });
+  await f.select(); m.seed(); const snapshot = { ...m.query(), geminiConversationId: 'remote-one' };
+  f.statuses.set(C1, 2); await assert.rejects(f.host.resetMapping(snapshot), { code: 'HOST_BUSY' });
+  f.statuses.delete(C1); await assert.rejects(f.host.resetMapping(snapshot), { code: 'HOST_STATUS_UNKNOWN' });
+  f.statuses.set(C1, 1);
+  for (const change of [{ accountId: 'bad' }, { model: 'bad' }, { thinking: 3 }]) {
+    await assert.rejects(f.host.resetMapping({ ...snapshot, ...change }), { code: 'INVALID_SELECTION' });
+  }
+  assert.equal(m.store.getMapping(m.query()).status, 'mapped');
+});
+test('mapping reset clears only current CID failure and leaves other CID blocked', async t => {
+  const m = mappingFixture(), f = await fixture(t, { gemini: { ...m.gemini, generate: async () => { throw Error('failure'); } } });
+  await f.select(); await f.host.mode({ enabled: true, conversationId: C1 });
+  await f.post(f.envelope(C1)); await f.post(f.envelope(C2)); m.seed();
+  const state = await f.host.resetMapping({ ...m.query(), geminiConversationId: 'remote-one' });
+  assert.equal(state.circuitCount, 1); assert.equal(state.lastError.conversationId, C2);
+  assert.equal((await f.post(f.envelope(C2))).status, 409);
+  assert.equal((await f.post(f.envelope(C1))).status, 502);
+});
+test('reset refuses an active CID even if RPC reports idle and a default change revoked its ticket', async t => {
+  let entered, release;
+  const ready = new Promise(resolve => { entered = resolve; }), gate = new Promise(resolve => { release = resolve; });
+  const m = mappingFixture(), f = await fixture(t, { gemini: { ...m.gemini, generate: async () => {
+    entered(); await gate; return { model, response: { candidates: [] } };
+  } } });
+  await f.select(); m.seed(); await f.host.mode({ enabled: true, conversationId: C1 });
+  const request = f.post(f.envelope(C1)); await ready;
+  assert.equal((await f.host.state({ conversationId: C1 })).mapping.status, 'busy');
+  try { await assert.rejects(f.host.resetMapping({ ...m.query(), geminiConversationId: 'remote-one' }), { code: 'HOST_BUSY' }); }
+  finally { release(); await request; }
+});
+test('mapping conflict errors expose fixed Chinese messages and public 409 codes', () => {
+  for (const code of ['MAPPING_SELECTION_CHANGED', 'MAPPING_CHANGED', 'MAPPING_NOT_FOUND']) {
+    const safe = publicError({ code, status: 409, message: 'opaque-secret' });
+    assert.equal(safe.status, 409); assert.equal(safe.body.error.code, code);
+    assert.match(safe.body.error.message, /[\u4e00-\u9fff]/);
+    assert.ok(!JSON.stringify(safe).includes('opaque-secret'));
+  }
+});
+
+test('failed current generation invalidates only its immutable binding, retaining alternate account and thinking mappings', async t => {
+  const m = mappingFixture(), f = await fixture(t, { gemini: { ...m.gemini, generate: async () => { throw Error('failure'); } } });
+  await f.select(); m.seed(); m.seed(m.query(C1, B), 'remote-b'); m.seed(m.query(C1, A, 1), 'remote-thinking');
+  await f.host.mode({ enabled: true, conversationId: C1 });
+  assert.equal((await f.post(f.envelope(C1))).status, 502);
+  assert.equal(m.store.getMapping(m.query()).status, 'unmapped');
+  assert.equal(m.store.getMapping(m.query(C1, B)).status, 'mapped');
+  assert.equal(m.store.getMapping(m.query(C1, A, 1)).status, 'mapped');
+});
+test('queued reset checks saved selection after an earlier account change completes', async t => {
+  const m = mappingFixture(), f = await fixture(t, { gemini: m.gemini });
+  await f.select(); m.seed(); m.seed(m.query(C1, B), 'remote-b');
+  let entered, release;
+  const ready = new Promise(resolve => { entered = resolve; }), gate = new Promise(resolve => { release = resolve; });
+  f.accounts.getAccessToken = async () => { entered(); await gate; return 'fixture-token'; };
+  const selecting = f.select(C1, B); await ready;
+  const resetting = f.host.resetMapping({ ...m.query(), geminiConversationId: 'remote-one' });
+  const rejected = assert.rejects(resetting, { code: 'MAPPING_SELECTION_CHANGED' });
+  release(); await selecting; await rejected;
+  assert.equal(m.store.getMapping(m.query()).status, 'mapped');
+  assert.equal(m.store.getMapping(m.query(C1, B)).status, 'mapped');
+});
+test('host mapping reports expired cursors as unmapped without refreshing idle TTL', async t => {
+  let now = 0;
+  const store = new ContinuationStore({ now: () => now, idleTtlMs: 10 });
+  const q = { accountId: A, conversationId: C1, model, thinking: 2 };
+  const ticket = store.begin({ ...q, hostContext: { contents: [{ role: 'user', parts: [{ text: 'synthetic' }] }] } });
+  store.commit(ticket, { handle: { conversationId: 'expired-remote', bytes: Buffer.from('private') }, assistant: { role: 'model', parts: [{ text: 'ok' }] } });
+  const f = await fixture(t, { gemini: { getMapping: query => store.getMapping(query) } });
+  await f.select(); now = 9;
+  assert.equal((await f.host.state({ conversationId: C1 })).mapping.status, 'mapped');
+  now = 10; const mapping = (await f.host.state({ conversationId: C1 })).mapping;
+  assert.equal(mapping.status, 'unmapped'); assert.equal(mapping.geminiConversationId, null);
+  await assert.rejects(f.host.resetMapping({ ...q, geminiConversationId: 'expired-remote' }), { code: 'MAPPING_NOT_FOUND' });
+});
+
+test('real host reset makes the next generation send complete context while another CID continues incrementally', async t => {
+  const turns = [], gemini = createGemini({ getAccessToken: async () => 'fixture', provider: { async runTurn(a, request, delta, options) {
+    turns.push({ request, options });
+    return { model, resolvedModeCategory: 3, thinkingLevel: 2, attribution: 'Used 4 Neon High model',
+      content: JSON.stringify({ role: 'assistant', content: 'accepted answer' }), calls: [],
+      nativeEvidence: { wireEnded: true, modelCompleted: true, observedMode: 3, observedThinking: 2,
+        upstreamHttpStatus: 200, grpcStatus: 0 },
+      continuationHandle: { conversationId: options.continuation?.expectedConvId ?? 'remote-' + turns.length,
+        bytes: Buffer.from('synthetic-private-handle') } };
+  } } });
+  const f = await fixture(t, { gemini });
+  await f.select(); await f.host.mode({ enabled: true, conversationId: C1 });
+  const send = async body => {
+    const response = await f.post(body, 'generateContent'); assert.equal(response.status, 200);
+    const result = await response.json();
+    body.request.contents.push(result.response.candidates[0].content, { role: 'user', parts: [{ text: 'next task' }] });
+  };
+  const one = f.envelope(C1), two = f.envelope(C2);
+  one.request.systemInstruction = { parts: [{ text: 'COMPLETE SYNTHETIC PROJECT RULES' }] };
+  two.request.systemInstruction = structuredClone(one.request.systemInstruction);
+  await send(one); await send(two); await send(one);
+  assert.equal(turns[2].options.continuation.expectedConvId, 'remote-1');
+  const { mapping } = await f.host.state({ conversationId: C1 });
+  await f.host.resetMapping(mapping);
+  assert.equal(turns.length, 3);
+  await send(one);
+  assert.equal(turns[3].options.continuation, undefined); assert.equal(turns[3].options.wireMessages, undefined);
+  assert.match(turns[3].request.messages[0].content, /COMPLETE SYNTHETIC PROJECT RULES/);
+  assert.match(turns[3].request.messages[0].content, /accepted answer/);
+  await send(two);
+  assert.equal(turns[4].options.continuation.expectedConvId, 'remote-2');
+  assert.doesNotMatch(turns[4].options.wireMessages[0].content, /COMPLETE SYNTHETIC PROJECT RULES/);
+});
+
+test('reset rejects a current not-fully-idle summary even when top-level status reports idle', async t => {
+  const m = mappingFixture(), f = await fixture(t, { gemini: m.gemini });
+  await f.select(); m.seed(); f.list.find(summary => summary.conversationId === C1).notFullyIdle = true;
+  await assert.rejects(f.host.resetMapping({ ...m.query(), geminiConversationId: 'remote-one' }), { code: 'HOST_BUSY' });
+  assert.equal(m.store.getMapping(m.query()).status, 'mapped');
+});
+
+test('reset captures the clicked remote ID before async work and rejects a mutated stale snapshot', async t => {
+  const m = mappingFixture(), f = await fixture(t, { gemini: m.gemini });
+  await f.select(); m.seed();
+  const snapshot = { ...m.query(), geminiConversationId: 'stale-remote' };
+  const resetting = f.host.resetMapping(snapshot);
+  snapshot.geminiConversationId = 'remote-one';
+  await assert.rejects(resetting, { code: 'MAPPING_CHANGED' });
+  assert.equal(m.store.getMapping(m.query()).status, 'mapped');
+});
+test('mapping public projection fixes binding scope and omits private provider fields', async t => {
+  const expiresAt = '2026-12-11T00:00:00.000Z';
+  const f = await fixture(t, { gemini: { getMapping: () => ({ accountId: B, conversationId: C2,
+    model: 'private-model', thinking: 4, status: 'mapped', geminiConversationId: 'remote-one',
+    turns: 3, expiresAt, bytes: Buffer.from('private-token'), prefixHash: 'private-hash',
+    history: 'private-history', prompt: 'private-prompt' }) } });
+  await f.select();
+  const mapping = (await f.host.state({ conversationId: C1 })).mapping;
+  assert.deepEqual(mapping, { accountId: A, conversationId: C1, model, thinking: 2,
+    status: 'mapped', geminiConversationId: 'remote-one', turns: 3, expiresAt });
+  assert.ok(!JSON.stringify(mapping).includes('private'));
+});
+test('mapping public projection validates status remote ID turns and ISO expiry', async t => {
+  let raw;
+  const f = await fixture(t, { gemini: { getMapping: () => raw } });
+  await f.select();
+  const empty = { accountId: A, conversationId: C1, model, thinking: 2, status: 'unmapped',
+    geminiConversationId: null, turns: 0, expiresAt: null };
+  for (const value of [null, { status: 'invalid', geminiConversationId: 'private' },
+    { status: 'mapped', geminiConversationId: 'x'.repeat(257) },
+    { status: 'mapped', geminiConversationId: '' }, { status: 'mapped', geminiConversationId: { private: true } },
+    { status: 'unmapped', geminiConversationId: 'old-remote', turns: 10, expiresAt: '2026-12-11T00:00:00.000Z' }]) {
+    raw = value; assert.deepEqual((await f.host.state({ conversationId: C1 })).mapping, empty);
+  }
+  for (const turns of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, '3']) {
+    raw = { status: 'busy', geminiConversationId: 'remote-one', turns, expiresAt: 'not-a-date' };
+    assert.deepEqual((await f.host.state({ conversationId: C1 })).mapping, { ...empty,
+      status: 'busy', geminiConversationId: 'remote-one' });
+  }
+  for (const expiresAt of [4, {}, '2026-02-30T00:00:00.000Z', '2026-12-11', '2026-12-11T00:00:00.000Z private']) {
+    raw = { status: 'mapped', geminiConversationId: 'remote-one', turns: 2, expiresAt };
+    assert.deepEqual((await f.host.state({ conversationId: C1 })).mapping, { ...empty,
+      status: 'mapped', geminiConversationId: 'remote-one', turns: 2 });
+  }
 });

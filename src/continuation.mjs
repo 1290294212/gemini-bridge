@@ -89,7 +89,8 @@ export class ContinuationStore {
     }
     if (this.#pending.size >= this.maxEntries) busy();
     this.#pending.set(key, {
-      ticket, accountId, conversationId, contextHash, contents,
+      ticket, accountId, conversationId, model, thinking, contextHash, contents,
+      prior: reason ? null : prior,
       createdAt: reason ? now : prior.createdAt, turns: reason ? 1 : prior.turns + 1,
     });
     return ticket;
@@ -103,6 +104,7 @@ export class ContinuationStore {
       || ticket.mode === 'continued' && handle.conversationId !== ticket.continuation.expectedConvId) return false;
     this.#entries.set(key, {
       accountId: pending.accountId, conversationId: pending.conversationId,
+      model: pending.model, thinking: pending.thinking,
       contextHash: pending.contextHash, prefixLength: pending.contents.length + 1,
       prefixHashes: [...new Set([hash([...pending.contents, assistant]),
         hash([...pending.contents, hostAnnotated(assistant)])])],
@@ -117,11 +119,26 @@ export class ContinuationStore {
   abort(ticket) {
     for (const [key, entry] of this.#pending) if (entry.ticket === ticket) this.#pending.delete(key);
   }
-  invalidate({ accountId, conversationId } = {}) {
+  getMapping({ accountId, conversationId, model, thinking }) {
+    const key = hash([accountId, conversationId, model, thinking]);
+    const pending = this.#pending.get(key), entry = this.#entries.get(key);
+    const empty = { accountId, conversationId, model, thinking,
+      status: 'unmapped', geminiConversationId: null, turns: 0, expiresAt: null };
+    const cursor = pending ? pending.prior : entry;
+    const expiresAt = cursor ? Math.min(cursor.lastUsedAt + this.idleTtlMs, cursor.createdAt + this.maxAgeMs) : null;
+    if (!pending && (!cursor || this.now() >= expiresAt || cursor.turns >= this.maxTurns)) return empty;
+    return { ...empty, status: pending ? 'busy' : 'mapped',
+      geminiConversationId: cursor?.handle.conversationId ?? null, turns: cursor?.turns ?? 0,
+      expiresAt: expiresAt === null ? null : new Date(expiresAt).toISOString() };
+  }
+  revokePending() { this.#pending.clear(); }
+  invalidate({ accountId, conversationId, model, thinking } = {}) {
     for (const collection of [this.#entries, this.#pending]) {
       for (const [key, entry] of collection) {
         if ((accountId === undefined || entry.accountId === accountId)
-          && (conversationId === undefined || entry.conversationId === conversationId)) collection.delete(key);
+          && (conversationId === undefined || entry.conversationId === conversationId)
+          && (model === undefined || entry.model === model)
+          && (thinking === undefined || entry.thinking === thinking)) collection.delete(key);
       }
     }
   }

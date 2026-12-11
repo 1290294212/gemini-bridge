@@ -169,6 +169,68 @@ p {
   margin-bottom: 10px;
 }
 
+.session-summary {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.session-summary > .card {
+  min-width: 0;
+  margin-bottom: 0;
+}
+
+.session-summary .section-heading {
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.session-summary p {
+  overflow-wrap: anywhere;
+}
+
+.mapping-account {
+  font-size: 11px;
+}
+
+.mapping-details {
+  margin: 10px 0 0;
+}
+
+.mapping-details > div + div {
+  margin-top: 8px;
+}
+
+.mapping-details dt {
+  font-size: 10.5px;
+  color: var(--soft);
+}
+
+.mapping-details dd {
+  margin: 2px 0 0;
+  min-width: 0;
+}
+
+.mapping-details code {
+  font: 10.5px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.mapping-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 10px;
+}
+
+.mapping-actions > button {
+  min-height: 28px;
+  padding: 4px 9px;
+  font-size: 11px;
+}
+
 .channel-card {
   padding: 14px 15px 12px;
   border-color: var(--line-strong);

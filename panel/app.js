@@ -8,6 +8,7 @@ let lastAccountsKey = '', login = null, editAccountId = '', removeAccountId = ''
 let localPoll, loginPoll, copyTimer;
 let loginEpoch = 0;
 let activeTab = 'accounts';
+let loadEpoch = 0;
 const initialQuotaRequested = new Set();
 const refreshingAccounts = new Set();
 
@@ -67,6 +68,38 @@ function option(select, value, label) {
 
 function activeBinding() {
   return state?.binding || state?.defaultBinding || null;
+}
+
+function currentMapping() {
+  const saved = activeBinding(), mapping = state?.mapping;
+  return saved && conversationId && mapping?.accountId === saved.accountId
+    && mapping.conversationId === conversationId && mapping.model === saved.model
+    && mapping.thinking === saved.thinking ? mapping : null;
+}
+
+function canResetMapping() {
+  const mapping = currentMapping();
+  return !working && !state?.closing && state?.host.status === 'idle' && state.host.canSwitch
+    && !isSelectionDirty() && mapping?.status === 'mapped'
+    && typeof mapping.geminiConversationId === 'string' && mapping.geminiConversationId.length > 0;
+}
+
+function renderMapping() {
+  const saved = activeBinding(), mapping = currentMapping();
+  $('mapping-account').textContent = saved
+    ? `${name(accountById(saved.accountId))} · ${modelName(saved.model)} · ${saved.thinking === 2 ? '深入' : '标准'}`
+    : '尚未配置接管账号';
+  $('mapping-host-id').textContent = conversationId || '—';
+  $('mapping-id').textContent = mapping?.geminiConversationId || '—';
+  const status = !conversationId ? '未关联' : !saved ? '未配置'
+    : mapping?.status === 'mapped' ? '已映射' : mapping?.status === 'busy' ? '请求中' : '待建立';
+  $('mapping-status').textContent = status;
+  $('mapping-status').className = 'badge' + (status === '已映射' ? ' badge-ok' : status === '请求中' ? ' badge-warn' : '');
+  $('mapping-help').textContent = !conversationId ? '在 Antigravity 会话中打开面板后查看映射。'
+    : !saved ? '先保存接管账号和模型，发送时建立对应映射。'
+    : mapping?.status === 'mapped' ? '已同步且历史匹配时只发送增量；重新建立将在下次发送时完整初始化。'
+    : mapping?.status === 'busy' ? '当前请求处理中，完成后更新映射。'
+    : '下次发送时创建并完整初始化。';
 }
 
 function isSelectionDirty() {
@@ -185,6 +218,7 @@ function renderButtons() {
   $('cancel').disabled = working || !saved;
   $('retry').hidden = !state.lastError;
   $('retry').disabled = working || !canSwitch;
+  $('reset-mapping').disabled = !canResetMapping();
 }
 
 function renderState() {
@@ -265,6 +299,7 @@ function renderState() {
   }
 
   renderBanners();
+  renderMapping();
   renderButtons();
 }
 
@@ -427,11 +462,14 @@ async function fetchInitialQuotas() {
 }
 
 async function load() {
+  const epoch = ++loadEpoch;
   try {
     const value = await api('/api/state', { conversationId });
+    if (epoch !== loadEpoch) return;
     state = value;
     renderState();
   } catch (error) {
+    if (epoch !== loadEpoch) return;
     pendingEnable = false;
     if (state) {
       state.host = { ...state.host, status: 'unknown', canSwitch: false };
@@ -494,6 +532,18 @@ $('mode-toggle').onclick = () => {
 
 $('retry').onclick = () => action(() => api('/api/retry', { ...(conversationId ? { conversationId } : {}) }), '已允许重试，请在原聊天框继续发送消息。');
 $('cancel').onclick = () => action(() => api('/api/cancel', { ...(conversationId ? { conversationId } : {}) }), '已请求取消当前回合。');
+$('reset-mapping').onclick = () => {
+  if (!canResetMapping()) return;
+  const { accountId, conversationId, model, thinking, geminiConversationId } = currentMapping();
+  return action(async () => {
+    try {
+      await api('/api/mapping/reset', { accountId, conversationId, model, thinking, geminiConversationId });
+    } catch (error) {
+      await load();
+      throw error;
+    }
+  }, '已放弃当前映射，下次发送时重新建立并同步完整上下文。');
+};
 $('add-account').onclick = () => openLogin();
 
 function clearLoginUi() {

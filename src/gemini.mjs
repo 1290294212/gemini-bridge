@@ -172,14 +172,16 @@ export function createGemini({
   });
   if (typeof direct.runTurn !== 'function') throw new TypeError('provider.runTurn is required');
   return Object.freeze({
+    getMapping(query) { return continuationStore.getMapping(query); },
+    revokePendingContinuations() { continuationStore.revokePending(); },
     clearContinuations(filter) { continuationStore.invalidate(filter); },
     async generate(accountId, nativeBody, { model = 'gemini-neon', thinking = 2, signal, conversationId } = {}) {
       let result, wireMessages, ticket;
+      const level = typeof thinking === 'string' && Object.hasOwn(REASONING_EFFORT_LEVELS, thinking)
+        ? REASONING_EFFORT_LEVELS[thinking] : thinking;
       try {
         aborted(signal);
         if (!NATIVE_MODELS.includes(model)) fail('UNSUPPORTED_MODEL');
-        const level = typeof thinking === 'string' && Object.hasOwn(REASONING_EFFORT_LEVELS, thinking)
-          ? REASONING_EFFORT_LEVELS[thinking] : thinking;
         if (![0, 1, 2, 4].includes(level)) fail('INVALID_THINKING_LEVEL');
         const prepared = prepareRequest(nativeBody);
         ticket = typeof conversationId === 'string' && conversationId.length > 0 && conversationId.length <= 256
@@ -218,7 +220,7 @@ export function createGemini({
       } catch (error) {
         if (ticket) continuationStore.abort(ticket);
         else if (error?.code !== 'CONTINUATION_BUSY' && typeof conversationId === 'string') {
-          continuationStore.invalidate({ accountId, conversationId });
+          continuationStore.invalidate({ accountId, conversationId, model, thinking: level });
         }
         throw safeFailure(error, result?.nativeEvidence ?? error?.nativeEvidence);
       }
