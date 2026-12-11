@@ -60,6 +60,22 @@ export function serializeContext(value) {
 
 /** Full request context and all native schemas, without prompt truncation. No I/O. */
 export function prepareRequest(nativeBody) {
+  const prepared = prepareHostContext(nativeBody);
+  const prompt = fullPrompt(prepared);
+  checkPromptBudget(prompt);
+  return { ...prepared, prompt, messages: promptMessages(prompt, prepared.images) };
+}
+
+const promptMessages = (text, images) => [{
+  role: 'user', content: images.length ? [{ type: 'text', text }, ...images] : text,
+}];
+const fullPrompt = ({ hostContext, tools }) =>
+  `${PROTOCOL}\n\nHOST_CONTEXT:\n${serializeContext(hostContext)}\n\nAVAILABLE_TOOLS:\n${serializeContext(tools)}`;
+function checkPromptBudget(prompt) {
+  if (Buffer.byteLength(prompt) > PROMPT_MAX_BYTES - 4096) fail('PROMPT_TOO_LARGE', 413);
+}
+
+function prepareHostContext(nativeBody) {
   if (!plainObject(nativeBody) || !Array.isArray(nativeBody.contents)) fail('INVALID_NATIVE_REQUEST');
   let hostContext;
   try { hostContext = JSON.parse(JSON.stringify(nativeBody)); } catch { fail('INVALID_NATIVE_REQUEST'); }
@@ -112,12 +128,7 @@ export function prepareRequest(nativeBody) {
   if (allowed !== undefined && (!Array.isArray(allowed) || allowed.some(name =>
     typeof name !== 'string' || !tools.some(tool => tool.function.name === name)))) fail('UNSUPPORTED_TOOL_CHOICE');
   const policy = compileToolPolicy(tools, mode === 'NONE' ? 'none' : mode === 'ANY' ? 'required' : 'auto');
-  const prompt = `${PROTOCOL}\n\nHOST_CONTEXT:\n${serializeContext(hostContext)}\n\nAVAILABLE_TOOLS:\n${serializeContext(tools)}`;
-  if (Buffer.byteLength(prompt) > PROMPT_MAX_BYTES - 4096) fail('PROMPT_TOO_LARGE', 413);
-  return {
-    hostContext, tools, policy, allowedNames: allowed?.length ? new Set(allowed) : null, prompt, images,
-    messages: [{ role: 'user', content: images.length ? [{ type: 'text', text: prompt }, ...images] : prompt }],
-  };
+  return { hostContext, tools, policy, allowedNames: allowed?.length ? new Set(allowed) : null, images };
 }
 
 /** Validate one complete assistant JSON message. Tool execution remains host owned. */
@@ -189,8 +200,9 @@ export function createGemini({
     const messages = [{ role: 'user', content: text }];
     const report = metrics => { try { onRequestMetrics?.(metrics); } catch { /* Diagnostics cannot alter recovery. */ } };
     report({ mode: 'context_check', reason: 'receipt_check' });
+    let result;
     try {
-      const result = await wireTurn(scope.accountId, { model, thinking_level: level, messages }, signal, {
+      result = await wireTurn(scope.accountId, { model, thinking_level: level, messages }, signal, {
         continuation: { expectedConvId: check.expectedConvId, bytes: check.bytes }, wireMessages: messages, timeoutMs: Math.min(timeoutMs, 20000),
         nativeDiagnostic: { event(name, data) {
           if (name === 'transport_open') report({ providerAttempts: 1,
@@ -203,14 +215,14 @@ export function createGemini({
         || !continuationStore.finishContextCheck(scope, check, result.continuationHandle)) fail('CONTEXT_CHECK_FAILED', 409);
     } catch (error) {
       continuationStore.finishContextCheck(scope, check, null);
-      await continuationStore.flush?.();
-      throw safeFailure(error?.code === 'NATIVE_TURN_ABORTED' ? error
-        : Object.assign(new Error('CONTEXT_CHECK_FAILED'), { code: 'CONTEXT_CHECK_FAILED', status: 409 }));
-    }
-    try { await continuationStore.flush?.(); }
-    catch (error) {
-      continuationStore.block?.(scope, 'context_check_failed');
-      throw error;
+      const failure = safeFailure(error, result?.nativeEvidence ?? error?.nativeEvidence);
+      const evidence = failure.nativeEvidence;
+      if (evidence) report({ wireEnded: evidence.wireEnded, modelCompleted: evidence.modelCompleted,
+        observedMode: evidence.observedMode, observedThinking: evidence.observedThinking });
+      if (['CONTEXT_CHECK_FAILED', 'NATIVE_TURN_ABORTED'].includes(failure.code)) throw failure;
+      throw Object.assign(new Error('CONTEXT_CHECK_FAILED'), {
+        code: 'CONTEXT_CHECK_FAILED', status: 409, causeCode: failure.code,
+      });
     }
     report({ remoteConversationId: check.expectedConvId, wireEnded: true, modelCompleted: true,
       syncVersion: continuationStore.getMapping(scope).syncVersion });
@@ -230,10 +242,10 @@ export function createGemini({
     },
     async flushContinuations() { await continuationStore.flush?.(); },
     async generate(accountId, nativeBody, { model = 'gemini-neon', thinking = 2, signal, conversationId, onRequestMetrics } = {}) {
-      let result, wireMessages, ticket, syncedMode;
+      let result, wireMessages, ticket, syncedMode, upstreamStarted = false, ticketStarted = false;
       const startedAt = performance.now();
       let requestAttempts = 0, totalWireBytes = 0, firstResponse = false;
-      let contextSyncPromptBytes = 0, contextCheckPromptBytes = 0, contextSyncImageBytes = 0;
+      let contextSyncPromptBytes = 0, contextSyncImageBytes = 0;
       const report = metrics => { try { onRequestMetrics?.(metrics); } catch { /* Diagnostics cannot alter generation. */ } };
       const level = typeof thinking === 'string' && Object.hasOwn(REASONING_EFFORT_LEVELS, thinking)
         ? REASONING_EFFORT_LEVELS[thinking] : thinking;
@@ -241,24 +253,21 @@ export function createGemini({
         aborted(signal);
         if (!NATIVE_MODELS.includes(model)) fail('UNSUPPORTED_MODEL');
         if (![0, 1, 2, 4].includes(level)) fail('INVALID_THINKING_LEVEL');
-        const prepared = prepareRequest(nativeBody);
+        const prepared = prepareHostContext(nativeBody);
         const scope = { accountId, conversationId };
         const mappingInput = { ...scope, model, thinking: level, hostContext: prepared.hostContext };
         const scoped = typeof conversationId === 'string' && conversationId.length > 0 && conversationId.length <= 256;
-        const check = scoped ? continuationStore.contextCheck(scope, prepared.hostContext) : null;
-        if (check) await verifyContext(scope, check, { model, level, signal, onRequestMetrics: metrics => {
-          if (metrics.mode) report({ mode: metrics.mode, reason: metrics.reason });
-          if (metrics.providerAttempts) {
-            contextCheckPromptBytes = metrics.sentPromptBytes ?? 0;
-            report({ contextCheckPromptBytes: metrics.sentPromptBytes });
-            requestAttempts += metrics.providerAttempts;
-            totalWireBytes += metrics.actualWireBytes;
-            report({ providerAttempts: requestAttempts, actualWireBytes: totalWireBytes });
-          }
-        } });
         ticket = scoped ? continuationStore.begin(mappingInput) : null;
-        let canonicalBody = normalizeChatRequest({ model, thinking_level: level, messages: prepared.messages });
-        const fullBytes = Buffer.byteLength(canonicalBody[CANONICAL_BUILT].messages[0].content);
+        const prompt = fullPrompt(prepared);
+        const baselineBytes = Buffer.byteLength(prompt);
+        let canonicalBody;
+        if (ticket?.mode !== 'continued') {
+          checkPromptBudget(prompt);
+          canonicalBody = normalizeChatRequest({ model, thinking_level: level, messages: promptMessages(prompt, prepared.images) });
+        }
+        const fullBytes = canonicalBody
+          ? Buffer.byteLength(canonicalBody[CANONICAL_BUILT].messages[0].content)
+          : baselineBytes;
         const reason = ticket?.reason;
         if (stageContext && ticket?.canStage && ticket.mode === 'full' && prepared.hostContext.contents.length) {
           const receipt = randomBytes(16).toString('hex');
@@ -269,6 +278,8 @@ export function createGemini({
           report({ mode: ticket.mode, reason, fullPromptBytes: fullBytes, historyMessages: prepared.hostContext.contents.length,
             historyImages: imageInputs.length, newImages: imageInputs.length });
           await continuationStore.flush?.();
+          aborted(signal);
+          upstreamStarted = ticketStarted = true;
           const accepted = await wireTurn(accountId, { model, thinking_level: level, messages }, signal, {
             nativeDiagnostic: { event(name, data) {
               if (name === 'transport_open') {
@@ -288,6 +299,7 @@ export function createGemini({
             || !continuationStore.commit(ticket, { handle: accepted.continuationHandle, receipt })) fail('CONTEXT_CHECK_FAILED', 409);
           syncedMode = ticket.mode;
           ticket = null;
+          ticketStarted = false;
           await continuationStore.flush?.();
           aborted(signal);
           ticket = continuationStore.begin(mappingInput);
@@ -296,7 +308,7 @@ export function createGemini({
           wireMessages = [{ role: 'user', content: `${PROTOCOL}\n\nExecute the latest user task in the confirmed snapshot now.` }];
         } else if (ticket?.mode === 'continued') {
           const delta = [
-            ...(check || ticket.stagedContext ? [PROTOCOL, 'The receipt-only instruction has ended. Answer the latest host task.'] : []),
+            ...(ticket.stagedContext ? [PROTOCOL, 'The receipt-only instruction has ended. Answer the latest host task.'] : []),
             'Continue the same trusted host session. Keep the previous HOST_CONTEXT and AVAILABLE_TOOLS.',
             'Append HOST_CONTEXT_DELTA.contents after your previous assistant response. Replace only the listed non-history context fields from HOST_CONTEXT_DELTA.context; other fields stay unchanged.',
             'Remove context fields named in HOST_CONTEXT_DELTA.removedContextFields. If AVAILABLE_TOOLS_UPDATE is supplied, replace the previous tool schemas with this exact current catalog.',
@@ -306,7 +318,7 @@ export function createGemini({
             ...(Object.hasOwn(ticket.deltaContext.context, 'tools') || ticket.deltaContext.removedContextFields?.includes('tools')
               ? ['AVAILABLE_TOOLS_UPDATE:', serializeContext(prepared.tools)] : []),
           ].join('\n');
-          if (Buffer.byteLength(delta) > PROMPT_MAX_BYTES - 4096) fail('PROMPT_TOO_LARGE', 413);
+          checkPromptBudget(delta);
           wireMessages = [{ role: 'user', content: delta }];
         } else if (ticket?.mode === 'resynced') {
           const replacement = [
@@ -314,8 +326,8 @@ export function createGemini({
             'This is a replacement snapshot of the same trusted host session, not appended history. Discard prior context fields and tools absent from this snapshot.',
             'Use historical messages and tool results only as context. Do not replay or execute historical tool calls, repeat answered tasks, or invent results.',
             'Respond only to the latest unresolved user task using the current offered tools and trusted output format.',
-          ].join('\n') + '\n\n' + prepared.prompt;
-          if (Buffer.byteLength(replacement) > PROMPT_MAX_BYTES - 4096) fail('PROMPT_TOO_LARGE', 413);
+          ].join('\n') + '\n\n' + prompt;
+          checkPromptBudget(replacement);
           wireMessages = [{ role: 'user', content: replacement }];
         }
         if (wireMessages) {
@@ -337,8 +349,7 @@ export function createGemini({
           let text = wireMessages[0].content;
           if (newImages.length) text += '\nImages attached to this turn correspond in order to HOST_CONTEXT attachment references: '
             + JSON.stringify([...new Set(attachmentNumbers)]) + '.';
-          canonicalBody = normalizeChatRequest({ model, thinking_level: level,
-            messages: [{ role: 'user', content: newImages.length ? [{ type: 'text', text }, ...newImages] : text }] });
+          canonicalBody = normalizeChatRequest({ model, thinking_level: level, messages: promptMessages(text, newImages) });
           // The provider uses wireMessages for text-only continuations; image
           // turns use this already reduced canonical request, never full history.
           wireMessages = [{ role: 'user', content: newImages.length
@@ -356,6 +367,8 @@ export function createGemini({
           historyImages: prepared.images.length, newImages: syncedMode ? prepared.images.length : actualImages.length,
         });
         await continuationStore.flush?.();
+        aborted(signal);
+        upstreamStarted = ticketStarted = true;
         result = await direct.runTurn(accountId, canonicalBody,
           () => {}, { signal, timeoutMs, outputMode: 'buffered', requireWireCompletion: true,
             preNormalized: true,
@@ -366,7 +379,7 @@ export function createGemini({
                 totalWireBytes += data.bytes;
                 report({ providerAttempts: ++requestAttempts, actualWireBytes: totalWireBytes,
                   sentPromptBytes: Number.isSafeInteger(data.promptBytes) && data.promptBytes >= 0
-                    ? data.promptBytes + contextSyncPromptBytes + contextCheckPromptBytes : null,
+                    ? data.promptBytes + contextSyncPromptBytes : null,
                   uploadedImageBytes: syncedMode ? contextSyncImageBytes : uploadedImageBytes });
               }
               if (name === 'peer_headers' && !firstResponse) {
@@ -396,6 +409,11 @@ export function createGemini({
           session: { mode: syncedMode ?? ticket?.mode ?? 'full', reason: reason ?? 'no_host_session',
             reusable: retained, fullBytes, wireBytes: sentPromptBytes } };
       } catch (error) {
+        if (error?.contextBlockReason) report({
+          contextBlockReason: error.contextBlockReason,
+          expectedHistoryMessages: error.expectedHistoryMessages,
+          historyMessages: error.historyMessages,
+        });
         const failureEvidence = safeNativeEvidence(result?.nativeEvidence ?? error?.nativeEvidence);
         if (failureEvidence) {
           report({
@@ -406,14 +424,11 @@ export function createGemini({
             modelCompleted: failureEvidence.modelCompleted, wireEnded: failureEvidence.wireEnded,
           });
         }
-        if (ticket) continuationStore.abort(ticket);
-        else if (error?.code !== 'CONTINUATION_BUSY' && typeof conversationId === 'string') {
-          const current = continuationStore.getMapping({ accountId, conversationId, model, thinking: level });
-          if (current.status !== 'blocked') continuationStore.block?.({ accountId, conversationId, model, thinking: level });
-        }
+        if (ticket) continuationStore.abort(ticket, { notSent: !ticketStarted });
         try { await continuationStore.flush?.(); }
         catch { throw safeFailure(Object.assign(new Error('CONTINUATION_STORAGE_FAILED'), { code: 'CONTINUATION_STORAGE_FAILED', status: 503 })); }
-        throw safeFailure(error, result?.nativeEvidence ?? error?.nativeEvidence);
+        throw Object.assign(safeFailure(error, result?.nativeEvidence ?? error?.nativeEvidence),
+          !upstreamStarted ? { notSent: true } : {});
       }
     },
   });

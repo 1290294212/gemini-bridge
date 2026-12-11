@@ -9,7 +9,8 @@ import { fileURLToPath } from 'node:url';
 const defaultRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const distributionName = 'gemini-bridge-for-antigravity';
 const runtimeRoots = ['plugin.json', 'sidecars', 'src', 'vendor', 'panel', 'assets', 'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md'];
-const sourceExtras = ['test', 'scripts/package.mjs', 'scripts/vendor.mjs', 'scripts/install.mjs', 'package.json',
+const installers = ['install.command', 'install.sh', 'install.cmd', 'scripts/install.mjs'];
+const sourceExtras = ['test', 'scripts/package.mjs', 'scripts/vendor.mjs', 'package.json',
   '.gitignore', '.gitattributes', 'CHANGELOG.md', 'docs/VALIDATION.md', 'docs/STYLE_HANDOFF.md'];
 const sensitive = /(?:\b(?:ya29\.[A-Za-z0-9_-]{20,}|1\/\/[0-9A-Za-z_-]{30,})|\b(?:access_token|refresh_token|accessToken|refreshToken)\s*[:=]\s*['"][A-Za-z0-9_-]{8,}['"]|\/Users\/[^/\s"']+\/(?:Documents\/Codex|\.gemini\/)|\/var\/folders\/)/;
 
@@ -35,7 +36,7 @@ export async function packagePlugin({ root = defaultRoot, outputDir } = {}) {
   if (manifest.name !== distributionName || !/^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/.test(manifest.version)) {
     throw new Error('Unexpected plugin identity/version');
   }
-  const runtimeFiles = (await Promise.all(runtimeRoots.map(name => filesUnder(root, name)))).flat().sort();
+  const runtimeFiles = (await Promise.all([...runtimeRoots, ...installers].map(name => filesUnder(root, name)))).flat().sort();
   for (const file of runtimeFiles) {
     const buffer = await fs.readFile(path.join(root, file));
     if (/\.(?:mjs|js|cjs|json|md|html|css)$/.test(file) && sensitive.test(buffer.toString('utf8'))) {
@@ -59,7 +60,7 @@ export async function packagePlugin({ root = defaultRoot, outputDir } = {}) {
       const destination = path.join(target, file);
       await fs.mkdir(path.dirname(destination), { recursive: true });
       await fs.copyFile(path.join(root, file), destination);
-      await fs.chmod(destination, 0o644);
+      await fs.chmod(destination, ['install.command', 'install.sh'].includes(file) ? 0o755 : 0o644);
       await fs.utimes(destination, new Date('2026-01-01T00:00:00Z'), new Date('2026-01-01T00:00:00Z'));
     }
     for (const [archive, files] of [[runtime, runtimeFiles], [source, sourceFiles]]) {

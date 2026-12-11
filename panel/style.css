@@ -639,32 +639,159 @@ p {
   background: color-mix(in srgb, var(--text) 2%, var(--surface));
 }
 
-.request-detail {
-  padding-block: 10px;
-  border-top: 1px solid color-mix(in srgb, var(--foreground, #888) 16%, transparent);
-}
-.request-detail summary {
-  cursor: pointer;
-  line-height: 1.6;
-  font-size: 12px;
-  overflow-wrap: anywhere;
-}
-.request-metrics {
+.request-log {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px 16px;
-  margin: 12px 0 0;
+  gap: 6px;
+  margin-block: 7px;
 }
-.request-metrics dt {
+
+.request-detail {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-inset);
+}
+
+.request-detail > summary {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) max-content;
+  align-items: baseline;
+  gap: 3px 9px;
+  padding: 7px 8px;
+  cursor: pointer;
+  list-style: none;
+  font-size: 12px;
+}
+
+.request-detail > summary::-webkit-details-marker {
+  display: none;
+}
+
+.request-title,
+.request-measures {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.request-title::before {
+  content: "";
+  flex: none;
+  width: 5px;
+  height: 5px;
+  border: solid var(--soft);
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(-45deg);
+}
+
+.request-detail[open] .request-title::before {
+  transform: rotate(45deg) translateY(-1px);
+}
+
+.request-mode {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.request-number, .request-mode, .request-measures, .request-meta {
+  color: var(--soft);
+}
+
+.request-number, .request-measures, .request-problem code {
+  font: 11px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.request-ok { color: var(--ok); }
+.request-bad { color: var(--danger); }
+.request-warn { color: var(--warn); }
+.request-running { color: var(--accent-fg); }
+
+.request-expanded {
+  padding: 7px 9px 8px;
+  border-top: 1px solid var(--line);
+}
+
+.request-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  margin: 4px 0 0;
   font-size: 11px;
-  opacity: .65;
-  margin-bottom: 3px;
 }
+
+.request-metrics > div {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  min-width: 0;
+}
+
+.request-metrics dt {
+  color: var(--soft);
+}
+
 .request-metrics dd {
   margin: 0;
-  font-size: 12px;
+  min-width: 0;
   font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
+}
+
+.request-card .request-problem {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 3px 8px;
+  margin-top: 4px;
+}
+
+.request-copy {
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent-fg);
+  font-size: 11px;
+}
+
+.request-diagnostics {
+  margin-top: 5px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.request-diagnostics > summary {
+  cursor: pointer;
+  color: var(--accent-fg);
+  font-size: 11px;
+}
+
+.request-diagnostic-groups {
+  margin-top: 4px;
+  padding-left: 9px;
+  border-left: 1px solid var(--line);
+}
+
+.request-diagnostic-group + .request-diagnostic-group {
+  margin-top: 5px;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+}
+
+.request-diagnostic-group h4 {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 650;
+}
+
+.request-diagnostic-group .request-metrics {
+  margin-top: 2px;
 }
 
 .request-card.is-running {
@@ -953,7 +1080,7 @@ button.subtle:hover:not(:disabled) {
 
 .account-title-group {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   gap: 6px;
   flex-wrap: wrap;
   min-width: 0;
@@ -961,58 +1088,60 @@ button.subtle:hover:not(:disabled) {
 
 .account-name {
   font-weight: 600;
-  font-size: 12.5px;
+  font-size: 12px;
   overflow-wrap: anywhere;
 }
 
 .account-email {
-  margin-top: 2px;
-  font-size: 11px;
+  font-size: 10.5px;
   color: var(--soft);
   overflow-wrap: anywhere;
 }
 
 .account-quota {
-  margin-top: 8px;
-  padding: 8px 9px;
+  margin-top: 6px;
+  padding: 6px 8px;
   border-radius: var(--radius-inset);
   border: 1px solid var(--hairline);
   background: var(--surface-inset);
 }
 
-.account-quota-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
 .account-quota-meta {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   flex-wrap: wrap;
   min-width: 0;
 }
 
-.quota-refresh-btn {
-  min-height: 23px;
-  padding: 2px 8px;
-  font-size: 11px;
-  border-radius: 5px;
-  flex-shrink: 0;
+.badge-tier {
+  justify-content: center;
+  min-width: 35px;
+  font-weight: 650;
+}
+
+.badge-tier-free {
+  color: var(--soft);
+  border-color: var(--line-strong);
+  background: var(--surface-hover);
+}
+
+.badge-tier-pro {
+  color: #10254e;
+  border-color: #85a7ff;
+  background: linear-gradient(145deg, #bdc3ff, #609af8 74%);
+}
+
+.badge-tier-ultra {
+  color: #50248e;
+  border-color: #c7a2f6;
+  background: #d7b7fa;
 }
 
 .account-quota-windows {
   display: grid;
-  gap: 7px;
-  margin-top: 8px;
-}
-
-.account-quota-empty {
-  margin: 6px 0 0;
-  font-size: 11px;
-  color: var(--soft);
+  gap: 5px;
+  margin-top: 6px;
 }
 
 .account-actions {
@@ -1020,17 +1149,18 @@ button.subtle:hover:not(:disabled) {
   align-items: center;
   gap: 4px;
   flex-wrap: wrap;
-  margin-top: 8px;
-  padding-top: 7px;
+  margin-top: 5px;
+  padding-top: 4px;
   border-top: 1px solid var(--hairline);
 }
 
 .account-actions button {
-  min-height: 24px;
-  padding: 2px 8px;
+  min-height: 21px;
+  padding: 1px 6px;
   border-color: transparent;
   color: var(--soft);
-  font-size: 11px;
+  font-size: 10.5px;
+  white-space: nowrap;
 }
 
 .account-actions button:hover:not(:disabled) {
@@ -1040,7 +1170,7 @@ button.subtle:hover:not(:disabled) {
 
 /* 使用额度进度条与状态 */
 .freshness {
-  font-size: 11px;
+  font-size: 10.5px;
   color: var(--soft);
 }
 
@@ -1053,24 +1183,28 @@ button.subtle:hover:not(:disabled) {
 }
 
 .quota-window {
-  margin: 0;
-}
-
-.quota-window-head {
-  display: flex;
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr) 63px 47px;
   align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  font-size: 11.5px;
+  gap: 7px;
+  margin: 0;
+  font-size: 11px;
 }
 
-.quota-window-head strong {
+.quota-label {
+  font: 600 10.5px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--soft);
+}
+
+.quota-percent {
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .quota-track {
   height: 5px;
-  margin: 4px 0 3px;
+  margin: 0;
   border-radius: 999px;
   background: color-mix(in srgb, var(--text) 10%, transparent);
   overflow: hidden;
@@ -1089,17 +1223,14 @@ button.subtle:hover:not(:disabled) {
 .quota-fill {
   height: 100%;
   border-radius: 999px;
-  background: var(--accent);
-  transition: width 0.2s ease;
-}
-
-.quota-fill.high {
-  background: var(--warn);
 }
 
 .quota-time {
-  font-size: 10.5px;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
   color: var(--soft);
+  white-space: nowrap;
+  text-align: right;
 }
 
 /* 页脚 */
@@ -1169,7 +1300,7 @@ dialog::backdrop {
   overflow-wrap: anywhere;
 }
 
-details {
+#login-dialog details {
   margin-top: 11px;
   padding: 8px 10px;
   border-radius: var(--radius-inset);
@@ -1178,11 +1309,11 @@ details {
   font-size: 11px;
 }
 
-details button {
+#login-dialog details button {
   margin-top: 8px;
 }
 
-summary {
+#login-dialog summary {
   cursor: pointer;
   color: var(--soft);
 }

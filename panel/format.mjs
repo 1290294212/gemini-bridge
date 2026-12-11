@@ -1,9 +1,9 @@
 export function quotaView(row = {}) {
   const value = row.percentMeaning === 'used' && Number.isFinite(row.providerPercent) &&
-    row.providerPercent >= 0 && row.providerPercent <= 100 ? Math.round(row.providerPercent * 10) / 10 : null;
+    row.providerPercent >= 0 && row.providerPercent <= 100 ? (1000 - Math.round(row.providerPercent * 10)) / 10 : null;
   return {
     label: ({ 'Current usage': '当前窗口', 'Weekly limit': '周窗口' })[row.label] || row.label || '额度窗口',
-    percent: value, text: value === null ? '比例未知' : `已用 ${value}%`,
+    percent: value, text: value === null ? '比例未知' : `剩余 ${value}%`,
     refreshAt: row.timestampMeaning === 'window_refresh' && Number.isFinite(Date.parse(row.providerTimestamp))
       ? row.providerTimestamp : null,
   };
@@ -43,6 +43,8 @@ const errors = {
   THINKING_MODE_MISMATCH: '返回的思考档位与选择不一致，本次请求已停止。',
   NATIVE_RATE_LIMITED: 'Gemini 当前受到限额限制，请查看额度与窗口刷新时间。',
   NATIVE_QUOTA_EXHAUSTED: 'Gemini 当前额度不足，请查看额度或稍后重试。',
+  NATIVE_QUOTA_INSUFFICIENT: 'Gemini 当前额度不足，请查看额度或稍后重试。',
+  NATIVE_AUTH_REJECTED: 'Gemini 拒绝了当前账号授权，请检查账号状态。',
   NATIVE_TURN_TIMEOUT: 'Gemini 响应没有按时完整结束，本次未完成的输出不会执行。',
   NATIVE_TURN_ABORTED: '本次 Gemini 请求已取消。',
   INVALID_TOOL_JSON: '模型没有返回可验证的工具格式，请换模型或显式重试。',
@@ -55,8 +57,8 @@ const errors = {
   BACKEND_FAILED: '连接 Gemini 时发生错误，本次已停止，请检查账号和网络状态。',
   CONTINUATION_STALE_HANDLE: 'Gemini 续接已失效，本次已停止，不会自动全量重建。请手动同步上下文或取消映射。',
   CONTINUATION_BUSY: '同一 Gemini 会话仍在请求中，请等待完成。',
-  CONTEXT_SYNC_REQUIRED: '无法确认安全续接，本次未发送全量上下文。请手动同步上下文或取消映射。',
-  CONTEXT_CHECK_FAILED: '远端上下文回执未确认。请手动检查或重新同步。',
+  CONTEXT_SYNC_REQUIRED: '本次无法确认续接，已保留上次进度。宿主历史重新匹配时可继续增量。',
+  CONTEXT_CHECK_FAILED: '远端回执未确认。原会话映射和已确认进度已保留。',
   CONTEXT_CHECK_UNAVAILABLE: '这条映射没有可用于检查的同步回执。',
   UNSUPPORTED_MEDIA_CONTINUATION: '当前媒体无法确认续接，本次未自动初始化。请手动同步上下文。',
   CONTINUATION_CAPACITY: '本地会话映射容量已满，已停止新建，不会自动丢弃已有映射。',
@@ -74,18 +76,18 @@ const errors = {
   UNAUTHORIZED: '面板连接已失效，请关闭面板后重新打开。',
   UNAUTHENTICATED: '面板连接已失效，请关闭面板后重新打开。',
   UNSUPPORTED_MEDIA: '当前附件类型尚不支持，请使用支持的图片或文本。',
-  PROMPT_TOO_LARGE: '当前上下文超过适配器限制，请先整理会话后重试。',
+  PROMPT_TOO_LARGE: '本次要发送的内容超过限制。请缩小本轮输入，或检查是否已安排完整同步。',
 };
 const TIERS = {
-  free: '基础账号',
-  pro: 'Google AI Pro',
-  ultra: 'Google AI Ultra',
-  plus: 'Google AI Plus',
-  ultra_neon: 'Google AI Ultra Neon',
+  free: 'Free',
+  pro: 'Pro',
+  ultra: 'Ultra',
+  plus: 'Plus',
+  ultra_neon: 'Ultra',
 };
 
 export function tierLabel(tier) {
-  return TIERS[tier] || '套餐未知';
+  return Object.hasOwn(TIERS, tier) ? TIERS[tier] : '套餐未知';
 }
 
 export function quotaFreshnessText(quota) {

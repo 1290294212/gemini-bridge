@@ -73,15 +73,28 @@ for (const [name, change] of [
 ]) test(`edited ${name} history blocks while retaining remote ID and safe progress`, () => {
   const store = new ContinuationStore(), request = seed(store), before = progress(store.getMapping(request));
   change(request);
-  assert.throws(() => store.begin(request), { code: 'CONTEXT_SYNC_REQUIRED' });
+  assert.throws(() => store.begin(request), { code: 'CONTEXT_SYNC_REQUIRED',
+    contextBlockReason: name === 'undo' ? 'short_history' : 'prefix_mismatch' });
   const mapping = blocked(store, request, 'history_changed');
   assert.equal(mapping.geminiConversationId, 'remote-one'); assert.deepEqual(progress(mapping), before);
-  assert.throws(() => store.begin(next(input())), { code: 'CONTEXT_SYNC_REQUIRED' });
+  assert.throws(() => store.begin(request), { code: 'CONTEXT_SYNC_REQUIRED' });
   store.markPending({ ...request, geminiConversationId: 'remote-one' });
   const ticket = store.begin(request); assert.equal(ticket.mode, 'resynced');
   assert.equal(ticket.reason, 'manual_sync');
   assert.equal(store.commit(ticket, { handle: handle(), assistant }), true);
   assert.equal(store.begin(next(request)).mode, 'continued');
+});
+test('a fresh matching host view recovers a pre-send history block after restart', () => {
+  const store = new ContinuationStore(), good = seed(store);
+  const stale = structuredClone(good);
+  stale.hostContext.contents[0].parts[0].text = 'unconfirmed host view';
+  assert.throws(() => store.begin(stale), { contextBlockReason: 'prefix_mismatch' });
+  const restored = new ContinuationStore({ snapshot: store.exportState() });
+  assert.throws(() => restored.begin(stale), { contextBlockReason: 'prefix_mismatch' });
+  const ticket = restored.begin(good);
+  assert.equal(ticket.mode, 'continued');
+  assert.equal(ticket.continuation.expectedConvId, 'remote-one');
+  assert.deepEqual(ticket.deltaContext.contents, good.hostContext.contents.slice(-1));
 });
 test('context changes and removals travel as delta without history replay', () => {
   const store = new ContinuationStore(), request = seed(store);
@@ -184,6 +197,83 @@ test('in-flight scope is busy across model changes and stale commits cannot rest
   store.invalidate(request);
   assert.equal(store.commit(ticket, { handle: handle(), assistant }), false);
   assert.equal(store.begin(request).mode, 'full');
+});
+
+test('known host tool annotations may vary anywhere in history without changing the checkpoint', () => {
+  const marker = 'c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I=';
+  for (const changed of ['annotation', 'argument', 'signature', 'result']) {
+    const store = new ContinuationStore(), request = input();
+    const functionCall = { id: 'prior-call', name: 'read_file', args: { Path: 'fixture.txt' } };
+    request.hostContext.contents.push(
+      { role: 'model', parts: [{ functionCall, thoughtSignature: marker }] },
+      { role: 'model', parts: [{ functionResponse: { id: 'prior-call', name: 'read_file', response: { text: 'original' } } }] },
+    );
+    const nextRequest = seed(store, request);
+    delete nextRequest.hostContext.contents[1].parts[0].thoughtSignature;
+    if (changed === 'argument') nextRequest.hostContext.contents[1].parts[0].functionCall.args.Path = 'another.txt';
+    if (changed === 'signature') nextRequest.hostContext.contents[1].parts[0].thoughtSignature = 'different';
+    if (changed === 'result') nextRequest.hostContext.contents[2].parts[0].functionResponse.response.text = 'modified';
+    const restored = new ContinuationStore({ snapshot: store.exportState() });
+    if (changed === 'annotation') {
+      const ticket = restored.begin(nextRequest);
+      assert.equal(ticket.mode, 'continued');
+      assert.deepEqual(ticket.deltaContext.contents, nextRequest.hostContext.contents.slice(-1));
+    } else assert.throws(() => restored.begin(nextRequest), { code: 'CONTEXT_SYNC_REQUIRED' });
+  }
+});
+test('plan handoff may add the fixed background-task hint to previously synchronized command results', () => {
+  const hint = '\nYOU MUST TAKE ONE OF THE FOLLOWING TWO ACTIONS: A) either proceed to other relevant work (if any) or, B) simply update the user with a short message (that you have launched the command and will wait for it to finish) and end the turn.\n DO NOTHING ELSE.';
+  const taskId = '12345678-1234-1234-1234-123456789abc/task-2';
+  const result = `Tool is running as a background task with task id: ${taskId}\n`
+    + 'Task logs are available at: file:///scratch/.system_generated/tasks/task-2.log\nLog output:\nStarted\n';
+  const system = '\n\n<SYSTEM_MESSAGE>\nPreserve this instruction.\n</SYSTEM_MESSAGE>';
+  const wrappedSystem = '\n\nThe following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.'
+    + system;
+  const call = { name: 'exit_plan_mode', id: 'plan-1', args: { plan: 'Implement the fixture.' } };
+  const answer = { role: 'model', parts: [{ functionCall: call }] };
+  for (const change of ['hint-added', 'hint-removed', 'result-edited', 'system-edited', 'ordinary-output', 'unexpected-suffix']) {
+    const store = new ContinuationStore(), base = input();
+    const name = change === 'ordinary-output' ? 'read_file' : 'run_command';
+    const output = change === 'hint-removed' ? result + hint : result;
+    base.hostContext.contents.push(
+      { role: 'model', parts: [{ functionResponse: { name, id: 'cmd-1', response: { output } } }] },
+      { role: 'model', parts: [{ functionResponse: { name, id: 'cmd-2', response: { output: output + system } } }] },
+      { role: 'model', parts: [{ functionResponse: { name, id: 'cmd-3', response: { output: output + wrappedSystem } } }] },
+    );
+    const request = seed(store, base, answer);
+    request.hostContext.contents.at(-1).role = 'model';
+    request.hostContext.contents.at(-1).parts = [{
+      functionResponse: { name: call.name, id: call.id, response: { output: 'Plan mode is off.' } },
+    }];
+    request.hostContext.contents[1].parts[0].functionResponse.response.output =
+      change === 'hint-removed' ? result : result + hint;
+    request.hostContext.contents[2].parts[0].functionResponse.response.output =
+      (change === 'result-edited' ? result.replace('Started', 'Failed') : result)
+      + (change === 'hint-removed' ? '' : hint) + system;
+    request.hostContext.contents[3].parts[0].functionResponse.response.output =
+      result + (change === 'hint-removed' ? '' : hint)
+      + (change === 'system-edited' ? wrappedSystem.replace('Preserve', 'Discard') : wrappedSystem);
+    if (change === 'unexpected-suffix') request.hostContext.contents[3].parts[0].functionResponse.response.output =
+      result + hint + '\n\nUnrecognized extra tool output.' + wrappedSystem;
+    const snapshot = store.exportState();
+    if (change === 'hint-added') {
+      // Upgrade a blocked checkpoint written without this semantic normalization.
+      delete snapshot.records[0].semanticPrefixHash;
+      snapshot.records[0].status = 'blocked';
+      snapshot.records[0].blockedReason = 'history_changed';
+    }
+    const restored = new ContinuationStore({ snapshot });
+    if (!['hint-added', 'hint-removed'].includes(change)) {
+      assert.throws(() => restored.begin(request), { contextBlockReason: 'prefix_mismatch' }, change);
+      continue;
+    }
+    const ticket = restored.begin(request);
+    assert.equal(ticket.mode, 'continued');
+    assert.equal(ticket.continuation.expectedConvId, 'remote-one');
+    assert.deepEqual(ticket.deltaContext.contents, request.hostContext.contents.slice(-1));
+    assert.equal(restored.commit(ticket, { handle: handle(), assistant }), true);
+    assert.equal(restored.getMapping(request).syncVersion, 1);
+  }
 });
 test('failed or cancelled requests block the known scope instead of authorizing full fallback', () => {
   for (const cancel of [(store, ticket) => store.abort(ticket), store => store.revokePending()]) {

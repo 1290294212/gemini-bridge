@@ -58,7 +58,10 @@ async function panel(initialOverrides = {}) {
     quota: {
       updatedAt: '2026-12-11T00:00:00Z',
       freshness: 'fresh',
-      usageRows: [{ label: 'Current usage', providerPercent: 25.5, percentMeaning: 'used', timestampMeaning: 'window_refresh', providerTimestamp: '2026-12-12T00:00:00Z' }],
+      usageRows: [
+        { label: 'Weekly limit', providerPercent: 90, percentMeaning: 'used' },
+        { label: 'Current usage', providerPercent: 25.5, percentMeaning: 'used', timestampMeaning: 'window_refresh', providerTimestamp: '2026-12-12T00:00:00Z' },
+      ],
     },
     subscription: { tier: 'pro' },
   };
@@ -329,40 +332,62 @@ test('request inspector displays exact byte and time measurements and no fake qu
     uploadedImageBytes: 0, responseBytes: 70, providerAttempts: 1, toolCalls: 0,
     remoteConversationId: 'remote-test', modelCompleted: true, wireEnded: true, syncVersion: 1,
   }] });
+  const row = page.get('request-log').children[0];
+  const diagnostic = findAll(row, el => el.className === 'request-diagnostics')[0];
+  assert.equal(row.open, false);
+  assert.ok(diagnostic);
+  assert.equal(diagnostic.open, false);
+  assert.deepEqual(findAll(diagnostic, el => el.tag === 'h4').map(el => el.textContent), ['传输与响应', '上下文']);
   const texts = findAll(page.get('request-log'), () => true).map(node => node.textContent).join('\n');
   assert.match(texts, /1,433 B/);
-  assert.match(texts, /2,500 ms/);
+  assert.match(texts, /2\.50 s/);
   assert.match(texts, /800 ms/);
   assert.match(texts, /增量/);
   assert.match(texts, /235/);
   assert.match(texts, /remote-test/);
+  assert.doesNotMatch(texts, /历史图片|未测得/);
   assert.doesNotMatch(texts, /节省额度|省.*token|100%/i);
   assert.ok(!page.requests.some(request => /generate|send-message/.test(request.route)));
+  row.open = true;
+  diagnostic.open = true;
+  page.state.requestLog[0].totalMs = 2600;
+  await [...page.timers.values()].find(timer => timer.delay === 3000).callback();
+  const updated = page.get('request-log').children[0];
+  assert.equal(updated.open, true);
+  assert.equal(findAll(updated, el => el.className === 'request-diagnostics')[0].open, true);
 });
-test('request inspector presents safe model identity diagnostics with unknown measurements left unknown', async () => {
+test('request diagnostics show applicable failure evidence and omit unknown fields', async () => {
   const page = await panel({ requestLog: [{
     id: 'synthetic-rejected-request', sequence: 1, status: 'failed', model: 'gemini-neon',
     fallback: 1, downgradeReason: 2, identityFailure: 'mode_mismatch', attributionModel: 'gemini-carbon',
   }] });
-  const rows = () => new Map(page.get('request-log').children[0].children[1].children
+  const rows = () => new Map(findAll(page.get('request-log'), el => el.className === 'request-metrics')
+    .flatMap(list => list.children)
     .map(row => row.children.map(node => node.textContent)));
   assert.equal(rows().get('上游回退'), '是');
-  assert.equal(rows().get('降级原因代码'), '2');
-  assert.equal(rows().get('身份校验失败'), '模型模式不符');
+  assert.equal(rows().get('降级原因码'), '2');
+  assert.equal(rows().get('模型校验'), '模型模式不符');
   assert.equal(rows().get('归属模型'), 'Gemini Carbon');
   page.state.requestLog = [{ id: 'unknown-measurements', sequence: 2, status: 'blocked',
-    identityFailure: '<unsafe-identity>', attributionModel: '<unsafe-model>' }];
+    identityFailure: '<unsafe-identity>', attributionModel: '<unsafe-model>', providerAttempts: 0,
+    contextBlockReason: 'prefix_mismatch', expectedHistoryMessages: 320, historyMessages: 321,
+    code: 'CONTEXT_SYNC_REQUIRED' }];
   await [...page.timers.values()].find(timer => timer.delay === 3000).callback();
-  assert.equal(rows().get('上游回退'), '未测得');
-  assert.equal(rows().get('降级原因代码'), '未测得');
-  assert.equal(rows().get('身份校验失败'), '未测得');
-  assert.equal(rows().get('归属模型'), '未测得');
+  assert.equal(rows().get('上游请求'), '0 次');
+  assert.equal(rows().get('已确认前缀 / 入站消息'), '320 / 321');
+  assert.equal(rows().get('拦截原因'), '已确认历史内容有变化');
+  assert.equal(rows().get('错误代码'), 'CONTEXT_SYNC_REQUIRED');
+  assert.equal(rows().has('实际出站载荷'), false);
+  assert.equal(rows().has('归属模型'), false);
+  page.state.requestLog = [{ id: 'receipt-timeout', sequence: 3, status: 'failed', mode: 'context_check',
+    code: 'CONTEXT_CHECK_FAILED', causeCode: 'NATIVE_TURN_TIMEOUT', sentPromptBytes: 152, providerAttempts: 1 }];
+  await [...page.timers.values()].find(timer => timer.delay === 3000).callback();
+  assert.equal(rows().get('具体原因'), 'NATIVE_TURN_TIMEOUT');
+  assert.match(page.get('request-log').children[0].children[0].children[0].children.at(-1).textContent, /回执检查/);
   page.state.requestLog = [{ id: 'explicit-no-fallback', sequence: 3, status: 'succeeded',
     fallback: 0, downgradeReason: 0, attributionModel: 'unknown' }];
   await [...page.timers.values()].find(timer => timer.delay === 3000).callback();
-  assert.equal(rows().get('上游回退'), '否');
-  assert.equal(rows().get('降级原因代码'), '0');
-  assert.equal(rows().get('归属模型'), '未知');
+  assert.equal(findAll(page.get('request-log'), el => el.className === 'request-diagnostics').length, 0);
 });
 test('a complete resync reply without a reusable cursor never claims synchronization committed', async () => {
   const page = await panel({ lastReply: { model: 'gemini-neon', at: '2026-12-11T03:00:00Z',
@@ -413,9 +438,12 @@ test('circuit banner and busy banner surface top-level retry and cancel controls
     circuitCount: 1,
   });
   assert.equal(errorPage.get('circuit-banner').hidden, false);
-  assert.equal(errorPage.get('retry').hidden, false);
+  assert.equal(errorPage.get('retry').hidden, true);
   assert.match(errorPage.get('circuit-message').textContent, /模型/);
   assert.match(errorPage.get('circuit-message').textContent, /11111111/);
+
+  const ownError = await panel({ lastError: { code: 'MODEL_DOWNGRADE_REJECTED', conversationId: 'conversation-fixture' } });
+  assert.equal(ownError.get('retry').hidden, false);
 
   const busyPage = await panel({ host: { status: 'busy', canSwitch: false } });
   assert.equal(busyPage.get('busy-banner').hidden, false);
@@ -570,10 +598,19 @@ test('inline account quota fetches ready accounts once initially and refreshes p
   assert.ok(!freshnessEls.some(el => el.textContent.includes('上次数据已过期')));
 
   const fills = findAll(page.get('accounts-list'), el => el.className.includes('quota-fill'));
-  assert.equal(fills.length, 1);
-  assert.equal(fills[0].style.width, '25.5%');
+  assert.deepEqual(fills.map(fill => fill.style.width), ['74.5%', '10%']);
+  assert.notEqual(fills[0].style.backgroundColor, fills[1].style.backgroundColor);
   const texts = findAll(page.get('accounts-list'), el => el.tag === 'strong').map(el => el.textContent);
-  assert.ok(texts.includes('已用 25.5%'));
+  assert.deepEqual(texts, ['剩余 74.5%', '剩余 10%', '比例未知', '比例未知']);
+  const labels = findAll(page.get('accounts-list'), el => el.className === 'quota-label').map(el => el.textContent);
+  assert.deepEqual(labels, ['5H', '7D', '5H', '7D']);
+  const tagText = findAll(page.get('accounts-list'), el => el.className.includes('badge-tier')).map(el => el.textContent);
+  assert.deepEqual(tagText, ['Pro', 'Free']);
+  const actionRows = findAll(page.get('accounts-list'), el => el.className === 'account-actions');
+  assert.deepEqual(actionRows.map(row => row.children.map(el => el.textContent)), [
+    ['修改备注', '刷新额度', '重新授权', '移除账号'],
+    ['修改备注', '刷新额度', '重新授权', '移除账号'],
+  ]);
 
   // Clicking the second account's manual refresh button refreshes only that account and leaves binding intact
   const refreshButtons = findAll(page.get('accounts-list'), el => el.className === 'quota-refresh-btn');

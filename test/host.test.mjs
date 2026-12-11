@@ -306,9 +306,20 @@ test('verified adapter downgrade errors remain fixed public codes, without upstr
   await f.select();await f.host.mode({enabled:true,conversationId:C1});const response=await f.post(f.envelope(C1));
   assert.equal((await response.json()).error.code,'MODEL_DOWNGRADE_REJECTED');
 });
-test('provider failure circuit survives selection and OFF/ON until explicit retry',async t=>{
+test('the first host reply, retry and request log preserve the upstream quota classification', async t => {
+  const f = await fixture(t, { gemini: { async generate() {
+    throw Object.assign(Error('private upstream details'), { code: 'NATIVE_QUOTA_EXHAUSTED', status: 429 });
+  } } });
+  await f.select(); await f.host.mode({ enabled: true, conversationId: C1 });
+  const first = await f.post(f.envelope(C1));
+  assert.equal((await first.json()).error.code, 'NATIVE_QUOTA_EXHAUSTED');
+  const next = await f.post(f.envelope(C1));
+  assert.equal((await next.json()).error.causeCode, 'NATIVE_QUOTA_EXHAUSTED');
+  assert.equal((await f.host.state({ conversationId: C1 })).requestLog.at(-1).code, 'NATIVE_QUOTA_EXHAUSTED');
+});
+test('provider failure circuit survives switching away and back and toggling OFF/ON',async t=>{
   let calls=0;const f=await fixture(t,{gemini:{generate:async()=>{calls++;throw Error('fail');}}});await f.select();await f.host.mode({enabled:true,conversationId:C1});await f.post(f.envelope(C1));
-  await f.select(C1,B);await f.host.mode({enabled:false,conversationId:C1});await f.host.mode({enabled:true,conversationId:C1});
+  await f.select(C1,B);await f.host.mode({enabled:false,conversationId:C1});await f.host.mode({enabled:true,conversationId:C1});await f.select(C1,A);
   assert.equal((await f.post(f.envelope(C1))).status,409);assert.equal(calls,1);
 });
 test('client disconnect aborts a real active generation without releasing busy host ownership',async t=>{
@@ -318,6 +329,81 @@ test('client disconnect aborts a real active generation without releasing busy h
   const controller=new AbortController();const request=fetch(f.host.proxyUrl+'/v1internal:generateContent',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(f.envelope(C1)),signal:controller.signal}).catch(()=>{});
   await ready;controller.abort();await cancelled;await request;await assert.rejects(f.select(C1,B),{code:'HOST_BUSY'});
 });
+test('an exact reattachment receives a validated tool reply once from the same generation', async t => {
+  let ready, complete, calls = 0;
+  const started = new Promise(resolve => { ready = resolve; });
+  const f = await fixture(t, { host: { reconnectMs: 500 }, gemini: { async generate(a, b, { signal }) {
+    calls++; ready();
+    return new Promise((resolve, reject) => {
+      complete = resolve;
+      signal.addEventListener('abort', () => reject(Error('aborted')), { once: true });
+    });
+  } } });
+  await f.select(); await f.host.mode({ enabled: true, conversationId: C1 });
+  f.statuses.set(C1, 2);
+  const payload = f.envelope(C1);
+  payload.request.labels.request_id = 'synthetic-request-id';
+  payload.request.labels.last_step_index = '12';
+  payload.requestId = 'transport-attempt-1';
+  const controller = new AbortController();
+  const records = async () => (await f.host.state({ conversationId: C1 })).requestLog;
+  const first = fetch(f.host.proxyUrl + '/v1internal:streamGenerateContent', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload), signal: controller.signal,
+  }).catch(() => {});
+  await started;
+  assert.equal((await f.post(payload)).status, 409, 'a live client already owns delivery');
+  controller.abort(); await first;
+  const entry = async () => (await records()).find(record => record.sequence === 1);
+  const deadline = Date.now() + 400;
+  while ((await entry()).delivery !== 'detached' && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal((await entry()).delivery, 'detached');
+  const wrong = structuredClone(payload);
+  wrong.request.contents[0].parts[0].text = 'different';
+  assert.equal((await f.post(wrong)).status, 409);
+  const otherInvocation = structuredClone(payload);
+  otherInvocation.request.labels.request_id = 'another-request';
+  assert.equal((await f.post(otherInvocation)).status, 409);
+  const sameInvocation = structuredClone(payload);
+  sameInvocation.requestId = 'transport-attempt-2';
+  sameInvocation.request.labels.last_step_index = '13';
+  const reconnected = f.post(sameInvocation);
+  while ((await entry()).delivery !== 'reattached' && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal((await entry()).delivery, 'reattached');
+  complete({ model, response: { candidates: [{ content: { parts: [{ functionCall: { id: 'tool-once', name: 'read_file' } }] } }] } });
+  const reply = await reconnected;
+  assert.equal(reply.status, 200);
+  assert.equal((await reply.text()).match(/tool-once/g)?.length, 1);
+  assert.equal(calls, 1);
+  assert.equal((await entry()).delivery, 'written');
+});
+for (const explicitStop of [false, true]) {
+  test(`a detached turn is aborted and never replayed after ${explicitStop ? 'explicit stop' : 'reconnect expiry'}`, async t => {
+    let ready, stopped, calls = 0;
+    const started = new Promise(resolve => { ready = resolve; });
+    const cancelled = new Promise(resolve => { stopped = resolve; });
+    const f = await fixture(t, { host: { reconnectMs: explicitStop ? 5000 : 60 }, gemini: { async generate(a, b, { signal }) {
+      calls++; ready();
+      return new Promise((resolve, reject) => signal.addEventListener('abort', () => {
+        stopped(); reject(Error('cancelled'));
+      }, { once: true }));
+    } } });
+    await f.select(); await f.host.mode({ enabled: true, conversationId: C1 });
+    const payload = f.envelope(C1);
+    payload.request.labels.request_id = 'synthetic-request-id';
+    const controller = new AbortController();
+    const request = fetch(f.host.proxyUrl + '/v1internal:streamGenerateContent', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload), signal: controller.signal,
+    }).catch(() => {});
+    await started;
+    controller.abort(); await request;
+    if (explicitStop) await f.host.cancel({ conversationId: C1 });
+    await cancelled;
+    const response = await f.post(payload);
+    assert.equal(response.status, 409);
+    assert.equal((await response.json()).error.code, 'BACKEND_RETRY_REQUIRED');
+    assert.equal(calls, 1);
+  });
+}
 test('expired accounts may begin explicit replacement OAuth while selection still requires ready',async t=>{
   const f=await fixture(t,{accounts:{list:async()=>[{id:A,status:'needs_reauth'}]}});
   await assert.rejects(f.select(),{code:'ACCOUNT_REAUTH_REQUIRED'});
@@ -368,7 +454,7 @@ test('closed persisted bindings do not block global routing or account maintenan
   await f.select(C1,B);f.statuses.delete(C1);
   await assert.rejects(f.host.mode({enabled:true,conversationId:C1}),{code:'HOST_STATUS_UNKNOWN'});
 });
-test('cross-conversation failure circuit is visible from another panel session and cleared globally when idle',async t=>{
+test('a scoped retry leaves other conversations and accounts blocked',async t=>{
   let calls=0;const f=await fixture(t,{gemini:{generate:async()=>{calls++;if(calls===1)throw Object.assign(Error('fail'),{code:'MODEL_DOWNGRADE_REJECTED'});return {model,response:{candidates:[{content:{parts:[{text:'ok'}]}}]}};}}});
   await f.select();await f.host.mode({enabled:true,conversationId:C1});
   assert.equal((await f.post(f.envelope(C2))).status,502);
@@ -376,12 +462,37 @@ test('cross-conversation failure circuit is visible from another panel session a
   assert.equal(panelState.lastError.code,'MODEL_DOWNGRADE_REJECTED');
   assert.equal(panelState.lastError.conversationId,C2);
   assert.equal(panelState.circuitCount,1);
-  f.statuses.set(C2,2);
-  await assert.rejects(f.host.retry({conversationId:C1}),{code:'HOST_BUSY'});
-  f.statuses.set(C2,1);
   const retried=await f.host.retry({conversationId:C1});
-  assert.equal(retried.lastError,null);assert.equal(retried.circuitCount,0);
+  assert.equal(retried.lastError.conversationId,C2);assert.equal(retried.circuitCount,1);
+  assert.equal((await f.post(f.envelope(C2))).status,409);
+  await f.select(C1,B);
+  assert.equal((await f.host.state({conversationId:C2})).lastError,null);
   assert.equal((await f.post(f.envelope(C2))).status,200);
+  await f.select(C1,A);
+  assert.equal((await f.post(f.envelope(C2))).status,409);
+  f.statuses.set(C2,2);
+  await assert.rejects(f.host.retry({conversationId:C2}),{code:'HOST_BUSY'});
+  f.statuses.set(C2,1);
+  assert.equal((await f.host.retry({conversationId:C2})).circuitCount,0);
+  assert.equal((await f.post(f.envelope(C2))).status,200);
+});
+
+test('host can accept a corrected request after a known unsent error without opening the circuit', async t => {
+  let attempts = 0;
+  const f = await fixture(t, { gemini: { async generate(account, request) {
+    if (request.contents[0].parts[0].text === 'oversized') {
+      throw Object.assign(Error('too large'), { code: 'PROMPT_TOO_LARGE', status: 413, notSent: true });
+    }
+    attempts++;
+    return { model, response: { candidates: [{ content: { parts: [{ text: 'ok' }] } }] } };
+  } } });
+  await f.select(); await f.host.mode({ enabled: true, conversationId: C1 });
+  const bad = f.envelope(C1);
+  bad.request.contents[0].parts[0].text = 'oversized';
+  assert.equal((await f.post(bad)).status, 413);
+  assert.equal((await f.host.state({ conversationId: C1 })).circuitCount, 0);
+  assert.equal((await f.post(f.envelope(C1))).status, 200);
+  assert.equal(attempts, 1);
 });
 
 function mappingFixture() {
@@ -792,6 +903,41 @@ test('manual context check is scoped to the saved mapping and logged without adv
   assert.equal(state.mapping.syncVersion, 2);
   assert.equal(state.requestLog[0].mode, 'context_check');
   assert.equal(state.requestLog[0].sentPromptBytes, 152);
+});
+
+test('receipt checks report their own failures and leave generation circuits untouched', async t => {
+  let shouldTimeout = true, shouldFailGeneration = false, sends = 0;
+  const f = await fixture(t, { gemini: {
+    getMapping: () => ({ status: 'mapped', canCheckContext: true, geminiConversationId: 'fixture-remote' }),
+    async checkContext({ onRequestMetrics }) {
+      onRequestMetrics({ mode: 'context_check', reason: 'receipt_check', providerAttempts: 1, sentPromptBytes: 152 });
+      if (shouldTimeout) throw Object.assign(new Error('Unconfirmed receipt'), {
+        code: 'CONTEXT_CHECK_FAILED', status: 409, causeCode: 'NATIVE_TURN_TIMEOUT',
+      });
+    },
+    async generate() {
+      sends++;
+      if (shouldFailGeneration) throw Object.assign(new Error('Fixture failure'), { code: 'NATIVE_TURN_ABORTED', status: 499 });
+      return { model, response: { candidates: [{ content: { parts: [{ text: 'fixture success' }] } }] } };
+    },
+  } });
+  await f.select(); await f.host.mode({ enabled: true, conversationId: C1 });
+  const input = { accountId: A, conversationId: C1, model, thinking: 2, geminiConversationId: 'fixture-remote' };
+  await assert.rejects(f.host.checkContext(input), { code: 'CONTEXT_CHECK_FAILED' });
+  const state = await f.host.state({ conversationId: C1 });
+  assert.equal(state.lastError, null);
+  assert.equal(state.circuitCount, 0);
+  assert.equal(state.requestLog[0].causeCode, 'NATIVE_TURN_TIMEOUT');
+  assert.equal((await f.post(f.envelope(C1))).status, 200);
+  shouldFailGeneration = true;
+  assert.equal((await f.post(f.envelope(C1))).status, 502);
+  await assert.rejects(f.host.checkContext(input), { code: 'CONTEXT_CHECK_FAILED' });
+  shouldTimeout = false;
+  await f.host.checkContext(input);
+  const blocked = await f.post(f.envelope(C1));
+  assert.equal(blocked.status, 409);
+  assert.equal((await blocked.json()).error.causeCode, 'NATIVE_TURN_ABORTED');
+  assert.equal(sends, 2);
 });
 
 test('shutdown restores routing and releases ownership even if checkpoint flush fails', async t => {

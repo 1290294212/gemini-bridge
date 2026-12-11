@@ -47,6 +47,15 @@ export async function startLoopbackLogin(config, dependencies = {}) {
   const callbackPath = config.nativeLoopback ? '/' : '/oauth/callback';
   let used = false, timer, resolveDone, rejectDone;
   const done = new Promise((resolve, reject) => { resolveDone = resolve; rejectDone = reject; });
+  function respond(res, completed, fallback) {
+    const render = dependencies.renderCallbackPage;
+    res.writeHead(completed ? 200 : 400, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+    });
+    res.end(render ? render(completed) : fallback);
+  }
   // Avoid unhandled-rejection warnings if the user closes before awaiting done.
   done.catch(() => {});
   const server = http.createServer(async (req, res) => {
@@ -61,7 +70,7 @@ export async function startLoopbackLogin(config, dependencies = {}) {
       res.once('finish', () => server.closeAllConnections());
       const code = url.searchParams.get('code');
       if (url.searchParams.has('error') || !code) {
-        used = consumed = true; res.writeHead(400); res.end('Login was not completed.');
+        used = consumed = true; respond(res, false, 'Login was not completed.');
         clearTimeout(timer); server.close(); rejectDone(Object.assign(new Error('User login not completed'), { code: 'LOGIN_DECLINED' })); return;
       }
       used = consumed = true;
@@ -70,12 +79,11 @@ export async function startLoopbackLogin(config, dependencies = {}) {
         if (config.clientSecret) body.set('client_secret', config.clientSecret);
         const tokens = await tokenRequest(body, config, tokenDependencies);
         if (tokenController.signal.aborted) return;
-        res.setHeader('Content-Type', 'text/html; charset=utf-8');
-        res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'");
-        res.end('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Google sign-in complete</title><h1>Google sign-in completed</h1><p>Return to the application to finish the remaining setup. You can keep this tab open or close it manually.</p><p lang="zh-HK">Google 登入已完成。請返回管理台查看其餘設定結果；你可以保留或手動關閉此分頁。</p></html>');
+        respond(res, true, '<!doctype html><html lang="en"><meta charset="utf-8"><title>Google sign-in complete</title><h1>Google sign-in completed</h1><p>Return to the application to finish setup.</p></html>');
         resolveDone(tokens);
       } catch (error) {
-        if (!res.destroyed) { res.writeHead(400); res.end('Token exchange was rejected; no credentials were saved.'); } rejectDone(error);
+        if (!res.destroyed && !res.headersSent) respond(res, false, 'Token exchange was rejected; no credentials were saved.');
+        rejectDone(error);
       } finally { clearTimeout(timer); server.close(); }
     } catch {
       // Invalid requests must neither escape this async listener nor cancel

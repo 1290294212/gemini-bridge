@@ -1,14 +1,14 @@
 import http from 'node:http';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createRpc } from './rpc.mjs';
 import { MODELS } from './gemini.mjs';
 import { TOOL_JSON_REASONS } from '../vendor/gemini-app2api/src/tool-protocol.mjs';
 import { createPersistentContinuationStore } from './session-persistence.mjs';
-import { RequestLog } from './request-log.mjs';
+import { PUBLIC_CODES, RequestLog } from './request-log.mjs';
 
 const execFileAsync = promisify(execFile);
 const CID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -18,37 +18,6 @@ const METADATA_METHODS = new Set([
 ]);
 const GENERATION_METHODS = new Set(['generateContent', 'streamGenerateContent']);
 export const fault = (code, status = 400) => Object.assign(new Error(code), { code, status });
-const PUBLIC_CODES = new Set(`
-  INVALID_REQUEST INVALID_CONVERSATION_ID INVALID_SELECTION INVALID_NATIVE_REQUEST
-  CONVERSATION_ID_CONFLICT BINDING_REQUIRED HOST_BUSY HOST_STATUS_UNKNOWN
-  HOST_RPC_FAILED HOST_CLOSING MODE_DISABLED ACCOUNT_LOCKED ACCOUNT_NOT_FOUND
-  ACCOUNT_REAUTH_REQUIRED BACKEND_RETRY_REQUIRED BACKEND_FAILED REQUEST_ABORTED
-  REQUEST_TOO_LARGE UNSUPPORTED_MEDIA TOO_MANY_IMAGES UNSUPPORTED_MODEL
-  INVALID_THINKING_LEVEL INVALID_NATIVE_TOOLS UNSUPPORTED_TOOL_SCHEMA
-  INVALID_NATIVE_RESPONSE UNDECLARED_TOOL INVALID_TOOL_ARGUMENTS
-  INCOMPLETE_NATIVE_RESPONSE NATIVE_TURN_ABORTED NATIVE_TURN_FAILED
-  INVALID_ACCOUNT_NOTE INVALID_LOGIN_HINT TOO_MANY_LOGINS LOGIN_NOT_FOUND
-  LOGIN_ALREADY_USED INVALID_CALLBACK_URL INVALID_LOGIN_STATE LOGIN_START_FAILED
-  LOGIN_FAILED ACCOUNT_ALREADY_EXISTS ACCOUNT_IDENTITY_MISMATCH
-  IDENTITY_NOT_VERIFIED IDENTITY_LOOKUP_FAILED IDENTITY_AUTH_REJECTED
-  LOGIN_DECLINED LOGIN_TIMEOUT LOGIN_ABORTED LOGIN_CANCELLED INVALID_CREDENTIAL
-  CREDENTIAL_STORE_FAILED CREDENTIAL_STORE_INVALID SERVICE_CLOSED ACCOUNT_CHANGED
-  QUOTA_REFRESH_FAILED QUOTA_THROTTLED METHOD_NOT_ALLOWED NOT_FOUND UNAUTHORIZED
-  ORIGIN_FORBIDDEN INVALID_CONTENT_TYPE INTERNAL_ERROR HOST_ALREADY_RUNNING
-  HOST_STORAGE_INVALID HOST_STORAGE_FAILED NATIVE_ENDPOINT_UNAVAILABLE
-  HOST_RPC_CONFIG_INVALID HOST_RPC_TIMEOUT HOST_RPC_INVALID_RESPONSE
-  HOST_RPC_RESPONSE_TOO_LARGE MODEL_DOWNGRADE_REJECTED NATIVE_TURN_TIMEOUT
-  THINKING_MODE_MISMATCH INVALID_TOOL_JSON PROMPT_TOO_LARGE OAUTH_REFRESH_FAILED
-  UNSUPPORTED_TOOL_CHOICE INVALID_ASSISTANT_MESSAGE TOOL_CHOICE_MISMATCH
-  UNEXPECTED_PROVIDER_TOOL_CALL ADMIN_TOKEN_REQUIRED ADMIN_CONFIG_INVALID
-  ADMIN_PRELOAD_UNAVAILABLE CONTINUATION_BUSY CONTINUATION_STALE_HANDLE
-  MAPPING_SELECTION_CHANGED MAPPING_CHANGED MAPPING_NOT_FOUND
-  CONTEXT_SYNC_REQUIRED UNSUPPORTED_MEDIA_CONTINUATION CONTINUATION_CAPACITY
-  CONTINUATION_STORAGE_INVALID CONTINUATION_STORAGE_FAILED
-  CONTEXT_CHECKPOINT_LIMIT
-  CONTEXT_CHECK_FAILED CONTEXT_CHECK_UNAVAILABLE
-`.trim().split(/\s+/));
-
 export function publicError(error) {
   const code = PUBLIC_CODES.has(error?.code) ? error.code : 'INTERNAL_ERROR';
   const status = code === 'INTERNAL_ERROR' ? 500
@@ -60,11 +29,16 @@ export function publicError(error) {
     BINDING_REQUIRED: '请先为当前会话选择账号和模型。',
     BACKEND_RETRY_REQUIRED: '上次请求失败，自动重试已暂停。请在 Gemini Bridge for Antigravity 面板点击“允许重试”，再回到对话框继续。',
     NATIVE_TURN_TIMEOUT: 'Gemini 请求超时，未收到完整回复。请在 Gemini Bridge for Antigravity 面板检查状态。',
+    NATIVE_RATE_LIMITED: 'Gemini 当前限流，请稍后再试并查看账号额度。',
+    NATIVE_QUOTA_EXHAUSTED: 'Gemini 账号当前额度不足，请查看窗口刷新时间。',
+    NATIVE_QUOTA_INSUFFICIENT: 'Gemini 账号当前额度不足，请查看窗口刷新时间。',
+    NATIVE_AUTH_REJECTED: 'Gemini 拒绝了当前账号授权，请检查账号状态。',
     CONTINUATION_STALE_HANDLE: 'Gemini 会话续接已失效，已停止发送。请手动同步上下文或取消映射，不会自动全量初始化。',
     CONTINUATION_BUSY: '同一会话的 Gemini 请求仍在执行，请等待完成。',
-    CONTEXT_SYNC_REQUIRED: '当前会话无法确认安全续接，未发送任何全量上下文。请手动同步上下文或取消映射。',
-    CONTEXT_CHECK_FAILED: '未能核对远端上下文回执。请检查远端上下文或手动重新同步。',
+    CONTEXT_SYNC_REQUIRED: '当前请求无法确认续接，未重发全量上下文。匹配的宿主历史可继续增量；历史已改变时请手动同步。',
+    CONTEXT_CHECK_FAILED: '未能核对远端上下文回执。原会话映射和已确认进度已保留。',
     CONTEXT_CHECK_UNAVAILABLE: '当前映射没有可用于核对的远端回执。',
+    PROMPT_TOO_LARGE: '本次要发送的上下文超过限制。请缩小本轮输入，或检查是否已安排完整同步。',
     UNSUPPORTED_MEDIA_CONTINUATION: '当前媒体无法确认续接，未自动重新初始化。请手动同步上下文。',
     CONTINUATION_CAPACITY: '本地会话映射容量已满，已停止新建，不会自动丢弃已有映射。',
     CONTINUATION_STORAGE_INVALID: '本地会话映射记录无法校验，已停止，未自动重新初始化。',
@@ -74,8 +48,8 @@ export function publicError(error) {
     MAPPING_CHANGED: '当前 Gemini 会话映射已改变，请刷新后重试。',
     MAPPING_NOT_FOUND: '当前没有可重建的 Gemini 会话映射。',
   };
-  const causeCode = code === 'BACKEND_RETRY_REQUIRED' && PUBLIC_CODES.has(error?.causeCode)
-    && error.causeCode !== 'BACKEND_RETRY_REQUIRED' ? error.causeCode : undefined;
+  const causeCode = ['BACKEND_RETRY_REQUIRED', 'CONTEXT_CHECK_FAILED'].includes(code)
+    && PUBLIC_CODES.has(error?.causeCode) && error.causeCode !== code ? error.causeCode : undefined;
   const toolProtocolReason = (code === 'INVALID_TOOL_JSON' || causeCode === 'INVALID_TOOL_JSON')
     && TOOL_JSON_REASONS.includes(error?.toolProtocolReason) ? error.toolProtocolReason : undefined;
   return {
@@ -96,7 +70,7 @@ export function json(res, status, value) {
 
 function safeSession(value) {
   if (!value || !['full', 'continued', 'resynced'].includes(value.mode)
-    || !Number.isSafeInteger(value.fullBytes) || value.fullBytes < 0 || value.fullBytes > 4 * 1024 * 1024
+    || !Number.isSafeInteger(value.fullBytes) || value.fullBytes < 0 || value.fullBytes > 256 * 1024 * 1024
     || !Number.isSafeInteger(value.wireBytes) || value.wireBytes < 0 || value.wireBytes > 4 * 1024 * 1024) return undefined;
   const reason = ['first_request', 'expired', 'context_changed', 'history_changed', 'media',
     'matched_history', 'no_host_session', 'manual_sync'].includes(value.reason) ? value.reason : 'first_request';
@@ -318,11 +292,12 @@ function cidValue(value) {
 /** Dependencies may be services or factories; factories run only after the owner lock. */
 export async function createHost({
   dataDir, accounts, gemini, models = MODELS, rpc = createRpc(), nativeUrl,
-  fetchImpl = fetch, timeoutMs = 180000, now = Date.now, readParentCommand,
+  fetchImpl = fetch, timeoutMs = 180000, reconnectMs = 0, now = Date.now, readParentCommand,
 } = {}) {
   if (typeof dataDir !== 'string' || !accounts || !gemini) {
     throw fault('HOST_STORAGE_INVALID', 500);
   }
+  if (!Number.isInteger(reconnectMs) || reconnectMs < 0 || reconnectMs > 10000) throw new TypeError('Invalid reconnect window');
   const unlock = await ownerLock(dataDir);
   let proxy;
   try {
@@ -342,7 +317,8 @@ export async function createHost({
       if (error.code !== 'ENOENT') throw fault('HOST_STORAGE_INVALID', 500);
     }
     const bindings = new Map(), owned = new Set(), active = new Map();
-    const circuits = new Set(), replies = new Map(), errors = new Map();
+    const circuits = new Map(), replies = new Map(), errors = new Map();
+    const scope = (accountId, cid) => `${accountId}/${cid}`;
     const requestLog = new RequestLog({ now });
     const locks = new Map(), loginAccounts = new Map();
     let defaultBinding = null, enabled = false, closing = false, closePromise;
@@ -466,10 +442,12 @@ export async function createHost({
         return 'idle';
       } catch { return 'unknown'; }
     }
-    function latestEntry(map, preferredCid) {
-      if (preferredCid && map.has(preferredCid)) return map.get(preferredCid);
+    function latestEntry(map, accountId, preferredCid) {
+      const current = preferredCid && map.get(scope(accountId, preferredCid));
+      if (current) return current;
       let latest = null;
-      for (const entry of map.values()) {
+      for (const [key, entry] of map) {
+        if (!key.startsWith(`${accountId}/`)) continue;
         if (!latest || String(entry.at ?? '') >= String(latest.at ?? '')) latest = entry;
       }
       return latest;
@@ -497,9 +475,9 @@ export async function createHost({
             && !locks.has(defaultBinding?.accountId),
           restoreStatus,
         },
-        lastReply: latestEntry(replies, conversationId),
-        lastError: latestEntry(errors, conversationId),
-        circuitCount: circuits.size,
+        lastReply: latestEntry(replies, binding?.accountId, conversationId),
+        lastError: latestEntry(errors, binding?.accountId, conversationId),
+        circuitCount: [...circuits.values()].filter(entry => entry.accountId === binding?.accountId).length,
         requestLog: binding && conversationId
           ? requestLog.list({ accountId: binding.accountId, conversationId }) : [],
       };
@@ -511,13 +489,20 @@ export async function createHost({
     await persist();
     const capability = '/' + randomBytes(24).toString('hex');
     proxy = http.createServer(async (req, res) => {
-      let cid, controller, requestId, started = false, disconnected = false;
-      const abort = () => { disconnected = true; controller?.abort(); };
+      let cid, requestId, scopeKey, turn, ownsTurn = false, disconnected = false;
+      function abort() {
+        disconnected = true;
+        if (turn?.client !== res) return;
+        turn.client = null;
+        if (!turn.fingerprint || turn.reattached || turn.controller.signal.aborted) return turn.controller.abort();
+        requestLog.update(requestId, { delivery: 'detached' });
+        turn.timer = setTimeout(() => turn.controller.abort(), reconnectMs).unref();
+      }
       const assertConnected = () => {
         if (disconnected || req.aborted || res.destroyed) throw fault('REQUEST_ABORTED', 499);
       };
-      req.on('aborted', abort);
-      res.on('close', () => { if (!res.writableEnded) abort(); });
+      req.once('aborted', abort);
+      res.once('close', () => { if (!res.writableEnded) abort(); });
       try {
         ensureOpen();
         const url = new URL(req.url, 'http://127.0.0.1');
@@ -559,6 +544,17 @@ export async function createHost({
           throw fault('CONVERSATION_ID_CONFLICT');
         }
         let binding;
+        // The host increments the transport attempt ID and may append a local
+        // status step on retry. Its inner request_id and model input stay fixed.
+        let fingerprint = null;
+        const labels = body.request?.labels;
+        if (reconnectMs && typeof labels?.request_id === 'string' && labels.request_id.length > 0 && labels.request_id.length <= 256) {
+          const { requestId: _attempt, request, ...envelope } = body;
+          const { last_step_index: _localStep, ...stableLabels } = labels;
+          fingerprint = createHash('sha256').update(JSON.stringify([
+            route, url.search, envelope, { ...request, labels: stableLabels },
+          ])).digest('hex');
+        }
         // The route switch, selection and beginning of a generation share this queue.
         // Provider I/O runs outside the queue, under an immutable per-CID binding.
         await serialize(async () => {
@@ -566,21 +562,42 @@ export async function createHost({
           if (!enabled) throw fault('MODE_DISABLED', 409);
           binding = defaultBinding;
           if (!binding) throw fault('BINDING_REQUIRED', 409);
+          scopeKey = scope(binding.accountId, cid);
+          const inFlight = active.get(cid);
+          if (inFlight?.fingerprint && fingerprint === inFlight.fingerprint && inFlight.binding === binding
+            && inFlight.timer && !inFlight.reattached && !inFlight.controller.signal.aborted) {
+            await checkUnlocked(binding.accountId);
+            assertConnected();
+            if (inFlight.controller.signal.aborted || active.get(cid) !== inFlight) throw fault('HOST_BUSY', 409);
+            clearTimeout(inFlight.timer);
+            inFlight.timer = null;
+            turn = inFlight;
+            requestId = turn.requestId;
+            turn.client = res;
+            turn.reattached = true;
+            requestLog.update(requestId, { delivery: 'reattached' });
+            return;
+          }
           requestId = requestLog.start({ ...binding, conversationId: cid, hostBytes: Buffer.byteLength(JSON.stringify(body.request)) });
-          if (circuits.has(cid)) throw Object.assign(fault('BACKEND_RETRY_REQUIRED', 409), {
-            causeCode: errors.get(cid)?.code,
-            toolProtocolReason: errors.get(cid)?.toolProtocolReason,
+          if (circuits.has(scopeKey)) throw Object.assign(fault('BACKEND_RETRY_REQUIRED', 409), {
+            causeCode: errors.get(scopeKey)?.code,
+            toolProtocolReason: errors.get(scopeKey)?.toolProtocolReason,
           });
           await checkUnlocked(binding.accountId);
           await account(binding.accountId);
           ensureOpen();
           assertConnected();
           if (active.get(cid)) throw fault('HOST_BUSY', 409);
-          controller = new AbortController();
-          active.set(cid, { controller, binding, startedAt: new Date(now()).toISOString() });
+          turn = { controller: new AbortController(), binding, startedAt: new Date(now()).toISOString(),
+            fingerprint, client: res, requestId };
+          active.set(cid, turn);
           owned.add(cid);
-          started = true;
+          ownsTurn = true;
         });
+        // The original handler is the sole producer and writes to the current
+        // attachment. A detached client never receives another copy.
+        if (!ownsTurn) return;
+        const { controller } = turn;
         let result;
         try {
           assertConnected();
@@ -593,46 +610,65 @@ export async function createHost({
         } catch (error) {
           const code = PUBLIC_CODES.has(error?.code) ? error.code
             : controller.signal.aborted ? 'REQUEST_ABORTED' : 'BACKEND_FAILED';
-          const mapping = gemini.getMapping?.({ ...binding, conversationId: cid });
-          // A stopped host invocation may attempt a new turn from a verified
-          // receipt. Ordinary backend failures still require explicit retry.
-          if (!(controller.signal.aborted && mapping?.canAutoCheckContext)) circuits.add(cid);
-          else circuits.delete(cid);
+          const notSent = error?.notSent === true;
+          if (!notSent) circuits.set(scopeKey, { accountId: binding.accountId, conversationId: cid });
           const reason = error?.nativeEvidence?.toolProtocolReason;
-          errors.set(cid, { code, at: new Date(now()).toISOString(), conversationId: cid,
+          errors.set(scopeKey, { code, at: new Date(now()).toISOString(), conversationId: cid,
+            ...(notSent ? { notSent: true } : {}),
             ...(TOOL_JSON_REASONS.includes(reason) ? { toolProtocolReason: reason } : {}) });
-          throw Object.assign(fault(code, controller.signal.aborted ? 499 : 502), { toolProtocolReason: reason });
+          const status = controller.signal.aborted ? 499
+            : notSent && Number.isInteger(error.status) ? error.status : 502;
+          throw Object.assign(fault(code, status), { toolProtocolReason: reason });
         }
         const toolNames = (result.response?.candidates ?? [])
           .flatMap(candidate => (candidate.content?.parts ?? [])
             .filter(part => part.functionCall).map(part => part.functionCall.name))
           .filter(name => typeof name === 'string' && /^[A-Za-z0-9_.:/-]{1,200}$/.test(name));
-        replies.set(cid, {
+        replies.set(scopeKey, {
           source: 'gemini', accountId: binding.accountId, model: result.model,
           at: new Date(now()).toISOString(), toolNames, conversationId: cid,
           ...(safeSession(result.session) ? { session: safeSession(result.session) } : {}),
         });
-        requestLog.finish(requestId, { status: 'succeeded', toolCalls: toolNames.length });
-        circuits.delete(cid);
-        errors.delete(cid);
+        circuits.delete(scopeKey);
+        errors.delete(scopeKey);
+        const recipient = turn.client;
+        if (!recipient || recipient.destroyed) {
+          // Validation completed but delivery cannot be proven. Never replay a
+          // tool reply by treating a subsequent generation as a fresh attempt.
+          requestLog.finish(requestId, { status: 'succeeded', toolCalls: toolNames.length, delivery: 'undelivered' });
+          return;
+        }
         const envelope = { response: result.response, traceId: '', metadata: {} };
+        if (turn.fingerprint) {
+          recipient.once('finish', () => requestLog.finish(requestId,
+            { status: 'succeeded', toolCalls: toolNames.length, delivery: 'written' }));
+          recipient.once('close', () => requestLog.finish(requestId,
+            { status: 'succeeded', toolCalls: toolNames.length, delivery: 'undelivered' }));
+        } else requestLog.finish(requestId, { status: 'succeeded', toolCalls: toolNames.length });
         if (route === 'streamGenerateContent') {
-          res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' });
-          res.end('data: ' + JSON.stringify(envelope) + '\n\n');
-        } else json(res, 200, envelope);
+          recipient.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' });
+          recipient.end('data: ' + JSON.stringify(envelope) + '\n\n');
+        } else json(recipient, 200, envelope);
       } catch (error) {
         requestLog.finish(requestId, {
           status: ['BACKEND_RETRY_REQUIRED', 'CONTEXT_SYNC_REQUIRED', 'UNSUPPORTED_MEDIA_CONTINUATION',
             'CONTINUATION_CAPACITY', 'CONTEXT_CHECKPOINT_LIMIT', 'HOST_BUSY'].includes(error?.code) ? 'blocked' : 'failed',
           code: PUBLIC_CODES.has(error?.code) ? error.code : 'INTERNAL_ERROR',
-          toolProtocolReason: errors.get(cid)?.toolProtocolReason,
+          toolProtocolReason: errors.get(scopeKey)?.toolProtocolReason,
         });
         const safe = publicError(error);
-        if (!res.headersSent && !res.destroyed) json(res, safe.status, safe.body);
-        else if (!res.destroyed) res.end();
+        const recipient = ownsTurn ? turn.client : res;
+        if (recipient && !recipient.destroyed) {
+          if (!recipient.headersSent) json(recipient, safe.status, safe.body);
+          else recipient.end();
+        }
       } finally {
         req.removeListener('aborted', abort);
-        if (started) active.delete(cid);
+        if (ownsTurn) {
+          clearTimeout(turn.timer);
+          turn.client = null;
+          active.delete(cid);
+        }
       }
     });
     proxy.requestTimeout = 190000;
@@ -675,18 +711,18 @@ export async function createHost({
               onRequestMetrics: metrics => requestLog.update(requestId, metrics) });
             requestLog.finish(requestId, { status: 'succeeded', toolCalls: 0 });
           } catch (error) {
-            requestLog.finish(requestId, { status: 'failed', code: error?.code });
-            circuits.add(conversationId);
-            errors.set(conversationId, { code: 'CONTEXT_CHECK_FAILED', at: new Date(now()).toISOString(), conversationId });
+            requestLog.finish(requestId, { status: 'failed', code: error?.code, causeCode: error?.causeCode });
             throw error;
           } finally { active.delete(conversationId); }
+          return;
         } else if (operation === 'sync') {
           if (typeof gemini.requestContextSync !== 'function') throw fault('MAPPING_NOT_FOUND', 409);
           gemini.requestContextSync({ ...query, geminiConversationId });
         } else gemini.clearContinuations?.(query);
         await gemini.flushContinuations?.();
-        circuits.delete(conversationId);
-        errors.delete(conversationId);
+        const key = scope(expected.accountId, conversationId);
+        circuits.delete(key);
+        errors.delete(key);
       });
       return state({ conversationId });
     }
@@ -754,13 +790,13 @@ export async function createHost({
       async retry({ conversationId = null } = {}) {
         if (conversationId !== null) conversationId = cidValue(conversationId);
         await serialize(async () => {
-          if (!defaultBinding && !circuits.size) throw fault('BINDING_REQUIRED', 409);
-          const checkIds = new Set(active.keys());
-          if (conversationId) checkIds.add(conversationId);
+          if (!defaultBinding) throw fault('BINDING_REQUIRED', 409);
+          const { accountId } = defaultBinding;
+          const checkIds = new Set(conversationId ? [conversationId]
+            : [...circuits.values()].filter(entry => entry.accountId === accountId).map(entry => entry.conversationId));
           for (const summary of await loadedSummaries()) {
-            if (circuits.has(summary.conversationId) || active.has(summary.conversationId)) {
+            if (checkIds.has(summary.conversationId)) {
               summaryIdle(summary);
-              checkIds.add(summary.conversationId);
             }
           }
           for (const id of checkIds) await idle(id);
@@ -775,8 +811,11 @@ export async function createHost({
               }
             }
           }
-          circuits.clear();
-          errors.clear();
+          for (const entries of [circuits, errors]) {
+            for (const key of entries.keys()) {
+              if (conversationId ? key === scope(accountId, conversationId) : key.startsWith(`${accountId}/`)) entries.delete(key);
+            }
+          }
         });
         return state({ conversationId });
       },
@@ -851,12 +890,12 @@ export async function createHost({
           locks.set(accountId, 'remove');
           try {
             const result = await accounts.remove(accountId);
+            for (const entries of [circuits, replies, errors]) {
+              for (const key of entries.keys()) if (key.startsWith(`${accountId}/`)) entries.delete(key);
+            }
             if (defaultBinding?.accountId === accountId) {
               defaultBinding = null;
               owned.clear();
-              circuits.clear();
-              replies.clear();
-              errors.clear();
             }
             await persist();
             return result;

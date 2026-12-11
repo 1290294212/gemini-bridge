@@ -5,6 +5,7 @@
  */
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { createVault } from './vault.mjs';
+import { renderOAuthPage } from './oauth-page.mjs';
 import {
   startLoopbackLogin as nativeStartLogin, refreshNativeCredential as nativeRefresh,
 } from '../vendor/gemini-app2api/native-wire/oauth-loopback.mjs';
@@ -260,7 +261,7 @@ export async function createAccounts({
     }
     let handle;
     startingLogins++;
-    try { handle = await startLoopbackLogin(OAUTH, { fetchImpl, signal: controller.signal }); }
+    try { handle = await startLoopbackLogin(OAUTH, { fetchImpl, signal: controller.signal, renderCallbackPage: renderOAuthPage }); }
     catch { throw fault('LOGIN_START_FAILED', 502); }
     finally { startingLogins--; }
     if (closed) { handle.close(); throw fault('SERVICE_CLOSED', 503); }

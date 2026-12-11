@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import { timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { fault, json, publicError, readJson } from './host.mjs';
+import { createUpdateChecker } from './updates.mjs';
 const ROUTES = new Map([
   ['/api/mapping/sync', 'syncContext'], ['/api/mapping/reset', 'resetMapping'], ['/api/state', 'state'], ['/api/mode', 'mode'], ['/api/select', 'select'],
   ['/api/mapping/check', 'checkContext'],
@@ -40,7 +41,7 @@ function allowedOrigin(origin, ownOrigin) {
 export async function createAdmin({
   host, token = process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN,
   port = 0, staticDir = fileURLToPath(new URL('../panel/', import.meta.url)),
-  preloadPath,
+  preloadPath, checkUpdates = createUpdateChecker(),
 } = {}) {
   if (typeof token !== 'string' || !token.trim()) {
     throw fault('ADMIN_TOKEN_REQUIRED', 503);
@@ -58,8 +59,9 @@ export async function createAdmin({
         throw fault('ORIGIN_FORBIDDEN', 403);
       }
       const method = ROUTES.get(url.pathname);
+      const updates = url.pathname === '/api/updates/check';
       const metadata = url.pathname === '/_sidecar/get-conversation-metadata';
-      if (method || metadata) {
+      if (method || metadata || updates) {
         if (req.method !== 'POST') throw fault('METHOD_NOT_ALLOWED', 405);
         const supplied = typeof req.headers['x-sidecar-token'] === 'string'
           ? Buffer.from(req.headers['x-sidecar-token']) : Buffer.alloc(0);
@@ -69,7 +71,7 @@ export async function createAdmin({
         const body = await readJson(req);
         const result = metadata
           ? { response: { conversationMetadata: { metadata: {} } } }
-          : await host[method](body);
+          : updates ? await checkUpdates(body) : await host[method](body);
         json(res, 200, result);
         return;
       }

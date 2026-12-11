@@ -30,6 +30,10 @@ test('independent archives contain runtime closure and licenses, without develop
       'README.md': 'Install from a directory.\n',
       'test/example.test.mjs': 'import "node:test";\n',
       'scripts/package.mjs': 'export const build = true;\n',
+      'scripts/install.mjs': 'export const install = true;\n',
+      'install.command': '#!/bin/sh\n',
+      'install.sh': '#!/bin/sh\n',
+      'install.cmd': '@echo off\r\n',
     };
     for (const [name, text] of Object.entries(files)) await fs.writeFile(path.join(root, name), text);
     await fs.mkdir(path.join(root, 'private'));
@@ -44,7 +48,10 @@ test('independent archives contain runtime closure and licenses, without develop
     assert.ok(names.includes(prefix + 'vendor/upstream/LICENSE'));
     assert.ok(names.includes(prefix + 'LICENSE'));
     assert.ok(names.includes(prefix + 'THIRD_PARTY_NOTICES.md'));
-    assert.ok(!names.some(name => name.includes('/test/') || name.includes('/scripts/') || name.includes('/private/')));
+    for (const name of ['install.command', 'install.sh', 'install.cmd', 'scripts/install.mjs']) {
+      assert.ok(names.includes(prefix + name));
+    }
+    assert.ok(!names.some(name => name.includes('/test/') || name.includes('/scripts/package.mjs') || name.includes('/private/')));
     const sourceNames = archiveEntries(result.source);
     assert.ok(sourceNames.includes(prefix + 'test/example.test.mjs'));
     assert.ok(sourceNames.includes(prefix + 'assets/gemini.svg'));

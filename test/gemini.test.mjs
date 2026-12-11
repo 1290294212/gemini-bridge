@@ -52,7 +52,7 @@ function fake(result = complete()) {
   return { seen, gemini: createGemini({ stageContext: false, getAccessToken: async () => 'injected-fixture-token', provider }) };
 }
 const sessionHandle = () => ({ conversationId: 'private-remote-conversation', bytes: Buffer.from('private-opaque-handle') });
-test('initial receipt survives cancellation, then a short check resumes without replay', async () => {
+test('a prior snapshot receipt survives cancellation without authorizing replay of the interrupted turn', async () => {
   const phases = [], input = body(), controller = new AbortController();
   const options = { conversationId: 'receipt-host', signal: controller.signal };
   let receipt;
@@ -80,13 +80,20 @@ test('initial receipt survives cancellation, then a short check resumes without 
   assert.equal(mapping.canCheckContext, true);
   const next = structuredClone(input);
   next.contents.push({ role: 'user', parts: [{ text: 'resume the synthetic task' }] });
-  const result = await gemini.generate('account-one', next, { conversationId: options.conversationId });
-  assert.equal(result.session.mode, 'continued');
-  assert.equal(phases.length, 4);
+  await assert.rejects(gemini.generate('account-one', next, { conversationId: options.conversationId }),
+    { code: 'CONTEXT_SYNC_REQUIRED', notSent: true });
+  assert.equal(phases.length, 2);
+  await gemini.checkContext({ accountId: 'account-one', conversationId: options.conversationId, model: 'gemini-neon', thinking: 2 });
+  assert.equal(phases.length, 3);
   assert.match(phases[2], /receipt/i);
-  assert.match(phases[3], /resume the synthetic task/);
+  const after = gemini.getMapping({ accountId: 'account-one', conversationId: options.conversationId });
+  assert.equal(after.status, 'blocked');
+  assert.equal(after.syncedMessageCount, mapping.syncedMessageCount);
+  await assert.rejects(gemini.generate('account-one', next, { conversationId: options.conversationId }),
+    { code: 'CONTEXT_SYNC_REQUIRED', notSent: true });
+  assert.equal(phases.length, 3);
 });
-test('a wrong receipt blocks recovery without another automatic query or full replay', async () => {
+test('a wrong receipt preserves the original interrupted state without another automatic query or full replay', async () => {
   const input = body(), controller = new AbortController();
   const options = { conversationId: 'wrong-receipt' };
   let calls = 0;
@@ -100,14 +107,63 @@ test('a wrong receipt blocks recovery without another automatic query or full re
     return complete(undefined, { content: 'UNKNOWN', continuationHandle: sessionHandle() });
   } } });
   await assert.rejects(gemini.generate('account-one', input, { ...options, signal: controller.signal }), { code: 'NATIVE_TURN_ABORTED' });
-  await assert.rejects(gemini.generate('account-one', input, options), { code: 'CONTEXT_CHECK_FAILED' });
+  await assert.rejects(gemini.checkContext({ accountId: 'account-one', ...options, model: 'gemini-neon', thinking: 2 }),
+    { code: 'CONTEXT_CHECK_FAILED' });
   await assert.rejects(gemini.generate('account-one', input, options), { code: 'CONTEXT_SYNC_REQUIRED' });
   assert.equal(calls, 3);
   const mapping = gemini.getMapping({ accountId: 'account-one', ...options });
   assert.equal(mapping.syncVersion, 1);
-  assert.equal(mapping.blockedReason, 'context_check_failed');
+  assert.equal(mapping.blockedReason, 'request_failed');
   assert.equal(mapping.canCheckContext, true);
   assert.equal(mapping.canAutoCheckContext, false);
+});
+test('a timed out receipt check leaves a healthy checkpoint available and reports the timeout separately', async () => {
+  const input = body(), options = { conversationId: 'receipt-check-timeout' };
+  let calls = 0;
+  const gemini = createGemini({ getAccessToken: async () => 'fixture', provider: { async runTurn(account, request, callback, context) {
+    if (++calls === 1) {
+      const receipt = request.messages[0].content.match(/CONTEXT_RECEIPT=([0-9a-f]{32})/)[1];
+      return complete(undefined, { content: receipt, continuationHandle: sessionHandle() });
+    }
+    if (calls === 3) {
+      assert.equal(context.continuation.expectedConvId, sessionHandle().conversationId);
+      throw Object.assign(new Error('private upstream details'), { code: 'NATIVE_TURN_TIMEOUT', status: 504,
+        nativeEvidence: { wireEnded: false, modelCompleted: false } });
+    }
+    return complete(undefined, { continuationHandle: sessionHandle() });
+  } } });
+  const first = await gemini.generate('account-one', input, options);
+  const scope = { accountId: 'account-one', ...options, model: 'gemini-neon', thinking: 2 };
+  const before = gemini.getMapping(scope), metrics = [];
+  await assert.rejects(gemini.checkContext({ ...scope, onRequestMetrics: update => metrics.push(update) }),
+    { code: 'CONTEXT_CHECK_FAILED', causeCode: 'NATIVE_TURN_TIMEOUT' });
+  assert.deepEqual(gemini.getMapping(scope), before);
+  assert.equal(metrics.at(-1).modelCompleted, false);
+  const continued = await gemini.generate(scope.accountId, followedBy(input, first.response), options);
+  assert.equal(continued.session.mode, 'continued');
+  assert.equal(calls, 4);
+});
+test('a successful receipt check cannot advance the generation continuation handle', async () => {
+  const input = body(), options = { conversationId: 'receipt-check-handle' };
+  let calls = 0, receipt;
+  const gemini = createGemini({ getAccessToken: async () => 'fixture', provider: { async runTurn(account, request, callback, context) {
+    if (++calls === 1) {
+      receipt = request.messages[0].content.match(/CONTEXT_RECEIPT=([0-9a-f]{32})/)[1];
+      return complete(undefined, { content: receipt, continuationHandle: sessionHandle() });
+    }
+    if (calls === 3) return complete(undefined, { content: receipt, continuationHandle: {
+      ...sessionHandle(), bytes: Buffer.from('check-only-handle'),
+    } });
+    if (calls === 4) assert.deepEqual(context.continuation.bytes, sessionHandle().bytes);
+    return complete(undefined, { continuationHandle: sessionHandle() });
+  } } });
+  const first = await gemini.generate('account-one', input, options);
+  const scope = { accountId: 'account-one', ...options, model: 'gemini-neon', thinking: 2 };
+  const before = gemini.getMapping(scope);
+  await gemini.checkContext(scope);
+  assert.deepEqual(gemini.getMapping(scope), before);
+  const continued = await gemini.generate(scope.accountId, followedBy(input, first.response), options);
+  assert.equal(continued.session.mode, 'continued');
 });
 const followedBy = (input, response, text = 'Continue without repeating the original history.') => ({
   ...structuredClone(input), contents: [...structuredClone(input.contents),
@@ -256,7 +312,7 @@ test('durable checkpoints are flushed before generation and persistence failure 
   await assert.rejects(gemini.generate('a', body(), { conversationId: 'durable-other' }), code('CONTINUATION_STORAGE_FAILED'));
   assert.equal(order.filter(value => value === 'generate').length, 1);
 });
-test('preflight cancellation and invalid requests block a known scope until explicit reset', async () => {
+test('preflight cancellation and invalid requests preserve a known scope for the next valid delta', async () => {
   for (const invalid of ['cancelled', 'invalid-input']) {
     const { gemini, seen } = fake(complete(undefined, { continuationHandle: sessionHandle() }));
     const input = body(), options = { conversationId: 'host-one' }, first = await gemini.generate('a', input, options);
@@ -265,16 +321,54 @@ test('preflight cancellation and invalid requests block a known scope until expl
     await assert.rejects(gemini.generate('a', invalid === 'invalid-input' ? {} : request,
       { ...options, ...(invalid === 'cancelled' ? { signal: controller.signal } : {}) }));
     const query = { accountId: 'a', ...options };
-    assert.equal(gemini.getMapping(query).status, 'blocked', invalid);
+    assert.equal(gemini.getMapping(query).status, 'mapped', invalid);
     assert.equal(gemini.getMapping(query).geminiConversationId, 'private-remote-conversation', invalid);
-    await assert.rejects(gemini.generate('a', request, options), code('CONTEXT_SYNC_REQUIRED'));
     assert.equal(seen.length, 1, invalid);
-    gemini.clearContinuations(query);
-    const reset = await gemini.generate('a', request, options);
-    assert.equal(reset.session.mode, 'full', invalid);
-    assert.equal(seen[1][3].continuation, undefined, invalid);
-    assert.match(seen[1][1].messages[0].content, /FULL SYSTEM|first task/);
+    const continued = await gemini.generate('a', request, options);
+    assert.equal(continued.session.mode, 'continued', invalid);
+    assert.equal(seen[1][3].continuation.expectedConvId, 'private-remote-conversation');
+    assert.doesNotMatch(seen[1][1].messages[0].content, /FULL SYSTEM|first task/);
   }
+});
+test('large hypothetical full prompts do not block a small valid continuation', async () => {
+  const { gemini, seen } = fake(complete(undefined, { continuationHandle: sessionHandle() }));
+  const input = { contents: [{ role: 'user', parts: [{ text: 'x'.repeat(4 * 1024 * 1024 - 8192) }] }] };
+  const options = { conversationId: 'large-history' };
+  const first = await gemini.generate('a', input, options);
+  const request = followedBy(input, first.response, 'y'.repeat(4800));
+  assert.ok(Buffer.byteLength(JSON.stringify(request)) < 4 * 1024 * 1024);
+  const continued = await gemini.generate('a', request, options);
+  assert.equal(continued.session.mode, 'continued');
+  assert.ok(continued.session.fullBytes > 4 * 1024 * 1024 - 4096);
+  assert.ok(continued.session.wireBytes < 6000);
+  assert.equal(seen[1][3].continuation.expectedConvId, 'private-remote-conversation');
+  assert.equal(gemini.getMapping({ accountId: 'a', ...options }).syncVersion, 1);
+});
+test('oversized new delta preserves confirmed progress and permits a smaller replacement', async () => {
+  const { gemini, seen } = fake(complete(undefined, { continuationHandle: sessionHandle() }));
+  const input = body(), options = { conversationId: 'large-delta' };
+  const first = await gemini.generate('a', input, options);
+  const scope = { accountId: 'a', ...options };
+  const before = gemini.getMapping(scope);
+  await assert.rejects(gemini.generate('a', followedBy(input, first.response, 'x'.repeat(4 * 1024 * 1024)), options),
+    { code: 'PROMPT_TOO_LARGE', notSent: true });
+  assert.deepEqual(gemini.getMapping(scope), before);
+  assert.equal(seen.length, 1);
+  const answer = await gemini.generate('a', followedBy(input, first.response), options);
+  assert.equal(answer.session.mode, 'continued');
+});
+test('an oversized manual synchronization remains queued without changing the checkpoint', async () => {
+  const { gemini, seen } = fake(complete(undefined, { continuationHandle: sessionHandle() }));
+  const input = body(), options = { conversationId: 'large-sync' };
+  const first = await gemini.generate('a', input, options);
+  const scope = { accountId: 'a', ...options, geminiConversationId: 'private-remote-conversation' };
+  gemini.requestContextSync(scope);
+  const before = gemini.getMapping(scope);
+  await assert.rejects(gemini.generate('a', followedBy(input, first.response, 'x'.repeat(4 * 1024 * 1024)), options),
+    { code: 'PROMPT_TOO_LARGE', notSent: true });
+  assert.equal(seen.length, 1);
+  assert.deepEqual(gemini.getMapping(scope), before);
+  assert.equal(before.syncPending, true);
 });
 const code = expected => error => error.code === expected;
 const plain = value => JSON.parse(JSON.stringify(value));
@@ -1001,20 +1095,18 @@ test('revoking pending adapter tickets prevents a late provider reply resurrecti
   assert.equal(synced.session.reason, 'manual_sync'); assert.equal(gemini.getMapping(query).status, 'mapped');
 });
 
-test('preflight failure at a different thinking level blocks the shared account and CID scope', async () => {
+test('preflight failure at a different thinking level leaves the shared checkpoint unchanged', async () => {
   const { gemini, seen } = fake(complete(undefined, { continuationHandle: sessionHandle() }));
   const input = body(), options = { conversationId: 'host-one' }, first = await gemini.generate('a', input, options);
   const controller = new AbortController(); controller.abort();
   await assert.rejects(gemini.generate('a', input, { ...options, thinking: 1, signal: controller.signal }));
   const query = { accountId: 'a', ...options, geminiConversationId: 'private-remote-conversation' };
-  assert.equal(gemini.getMapping({ ...query, thinking: 1 }).status, 'blocked');
+  assert.equal(gemini.getMapping({ ...query, thinking: 1 }).status, 'mapped');
   assert.equal(gemini.getMapping({ ...query, thinking: 2 }).geminiConversationId, query.geminiConversationId);
   const latest = followedBy(input, first.response);
-  await assert.rejects(gemini.generate('a', latest, options), code('CONTEXT_SYNC_REQUIRED'));
   assert.equal(seen.length, 1);
-  gemini.requestContextSync({ ...query, thinking: 1 });
   const recovered = await gemini.generate('a', latest, options);
-  assert.equal(recovered.session.mode, 'resynced');
+  assert.equal(recovered.session.mode, 'continued');
   assert.ok(seen[1][3].continuation);
   assert.equal(seen[1][3].continuation.expectedConvId, query.geminiConversationId);
 });

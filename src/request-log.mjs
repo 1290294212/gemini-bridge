@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { TOOL_JSON_REASONS } from '../vendor/gemini-app2api/src/tool-protocol.mjs';
 
 const MAX_BYTES = 256 * 1024 * 1024, MAX_DURATION = 24 * 60 * 60 * 1000, MAX_COUNT = 1_000_000;
-const PUBLIC_CODES = new Set(`
+export const PUBLIC_CODES = new Set(`
   INVALID_REQUEST INVALID_CONVERSATION_ID INVALID_SELECTION INVALID_NATIVE_REQUEST
   CONVERSATION_ID_CONFLICT BINDING_REQUIRED HOST_BUSY HOST_STATUS_UNKNOWN
   HOST_RPC_FAILED HOST_CLOSING MODE_DISABLED ACCOUNT_LOCKED ACCOUNT_NOT_FOUND
@@ -31,7 +31,7 @@ const PUBLIC_CODES = new Set(`
   CONTEXT_CHECK_FAILED CONTEXT_CHECK_UNAVAILABLE
   CONTEXT_CHECKPOINT_LIMIT CONTINUATION_STORAGE_INVALID CONTINUATION_STORAGE_FAILED
   NATIVE_QUOTA_EXHAUSTED NATIVE_QUOTA_INSUFFICIENT NATIVE_RATE_LIMITED
-  NATIVE_PERMISSION_OR_AUTH NATIVE_CREDENTIAL_REQUIRED NATIVE_AUTH_FAILED ACCOUNT_LOGIN_REQUIRED
+  NATIVE_PERMISSION_OR_AUTH NATIVE_CREDENTIAL_REQUIRED NATIVE_AUTH_FAILED NATIVE_AUTH_REJECTED ACCOUNT_LOGIN_REQUIRED
   NATIVE_UPSTREAM_UNAVAILABLE NATIVE_CONNECTION_FAILED NATIVE_STREAM_FAILED
   NATIVE_STREAM_RESET NATIVE_STREAM_CLOSED_EARLY NATIVE_HTTP_REJECTED
   NATIVE_INVALID_STATUS NATIVE_RECEIVE_LIMIT NATIVE_FRAME_REJECTED NATIVE_READER_BUSY
@@ -46,6 +46,9 @@ const metricValidators = {
   reason: oneOf(['first_request', 'matched_history', 'manual_sync', 'no_host_session', 'receipt_check']),
   contextSyncPromptBytes: value => bounded(value, MAX_BYTES),
   contextCheckPromptBytes: value => bounded(value, MAX_BYTES),
+  contextBlockReason: oneOf(['short_history', 'prefix_mismatch', 'unmatched_tool_result', 'empty_delta']),
+  delivery: oneOf(['detached', 'reattached', 'written', 'undelivered']),
+  expectedHistoryMessages: value => bounded(value, MAX_COUNT),
   fullPromptBytes: value => bounded(value, MAX_BYTES),
   sentPromptBytes: value => bounded(value, MAX_BYTES),
   hostBytes: value => bounded(value, MAX_BYTES),
@@ -70,6 +73,7 @@ const metricValidators = {
   modelCompleted: value => typeof value === 'boolean',
   syncVersion: value => bounded(value, MAX_COUNT),
   code: value => typeof value === 'string' && value.length <= 80 && PUBLIC_CODES.has(value),
+  causeCode: value => typeof value === 'string' && value.length <= 80 && PUBLIC_CODES.has(value),
   toolProtocolReason: oneOf(TOOL_JSON_REASONS),
 };
 

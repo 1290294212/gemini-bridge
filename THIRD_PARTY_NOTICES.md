@@ -32,6 +32,8 @@ are copied. Each `VENDORED.json` lists the copied source files.
   completion remains mandatory; strict mode never manufactures completion
   evidence or silently trims a response. Default upstream behavior is retained
   when the flag is absent.
+- The OAuth loopback listener accepts a local callback page renderer for the
+  plugin's branded confirmation and failure pages.
 - Includes OAuth loopback, quota, and subscription primitives for the account
   manager. Their presence does not trigger sign-in, network access, or generation.
 - NativeDirectProvider owns bounded native evidence checks. Its upload transport

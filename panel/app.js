@@ -14,6 +14,7 @@ let lastRequestLogKey = '';
 const tabNames = ['session', 'accounts', 'logs'];
 const initialQuotaRequested = new Set();
 const refreshingAccounts = new Set();
+let displayedQuota = new Map();
 
 const date = value => Number.isFinite(Date.parse(value))
   ? new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' }).format(new Date(value)) : '未知';
@@ -27,6 +28,26 @@ function notice(message, error = false) {
   $('notice-text').textContent = message;
   $('notice').classList.toggle('error', error);
   $('notice').hidden = !message;
+}
+
+async function checkUpdates(force = false) {
+  const button = $('check-updates'), link = $('download-update');
+  button.disabled = true;
+  try {
+    const update = await api('/api/updates/check', { force });
+    const version = typeof update.latest === 'string' && /^(?:0|[1-9]\d{0,8})(?:\.(?:0|[1-9]\d{0,8})){2}$/.test(update.latest)
+      ? update.latest : null;
+    link.hidden = update.status !== 'available' || !version;
+    if (link.hidden) link.removeAttribute('href');
+    else {
+      link.href = `https://github.com/1290294212/gemini-bridge-for-antigravity/releases/download/v${version}/gemini-bridge-for-antigravity-${version}.zip`;
+      link.textContent = `下载 v${version}`;
+    }
+    if (force) notice(update.status === 'unavailable' ? '暂时无法检查更新，请稍后再试。'
+      : link.hidden ? '暂无更新的正式版。' : '下载并解压后，运行包内安装助手。', update.status === 'unavailable');
+  } catch {
+    if (force) notice('暂时无法检查更新，请稍后再试。', true);
+  } finally { button.disabled = false; }
 }
 
 function switchTab(tab) {
@@ -47,7 +68,9 @@ async function api(route, body = {}) {
   });
   let value;
   try { value = await response.json(); } catch { throw Object.assign(new Error(), { code: 'INTERNAL_ERROR' }); }
-  if (!response.ok) throw Object.assign(new Error(), { code: value?.error?.code || 'INTERNAL_ERROR' });
+  if (!response.ok) throw Object.assign(new Error(), {
+    code: value?.error?.code || 'INTERNAL_ERROR', causeCode: value?.error?.causeCode,
+  });
   return value;
 }
 
@@ -58,7 +81,11 @@ async function action(callback, message) {
     await callback();
     if (message) notice(message);
     await load();
-  } catch (error) { notice(humanError(codeOf(error)), true); }
+  } catch (error) {
+    const code = codeOf(error);
+    const cause = code === 'CONTEXT_CHECK_FAILED' && error.causeCode ? ' ' + humanError(error.causeCode) : '';
+    notice(humanError(code) + cause, true);
+  }
   finally { working = false; renderButtons(); }
 }
 
@@ -104,60 +131,135 @@ function renderRequestLog() {
   const key = JSON.stringify(records);
   if (lastRequestLogKey === key) return;
   lastRequestLogKey = key;
-  const openIds = new Set([...container.children].filter(node => node.open).map(node => node.dataset.requestId));
+  const openIds = new Set(), openDiagnostics = new Set();
+  for (const row of container.children) {
+    if (row.open) openIds.add(row.dataset.requestId);
+    if ([...(row.children[1]?.children ?? [])].some(child => child.className === 'request-diagnostics' && child.open)) {
+      openDiagnostics.add(row.dataset.requestId);
+    }
+  }
   container.replaceChildren();
-  const number = value => Number.isFinite(value) ? new Intl.NumberFormat('en-US').format(value) : '未测得';
-  const bytes = value => Number.isFinite(value) ? `${number(value)} B` : '未测得';
-  const duration = value => Number.isFinite(value) ? `${number(value)} ms` : '未测得';
-  const pair = (left, right) => `${number(left)} / ${number(right)}`;
-  const checked = value => value === true ? '通过' : value === false ? '未通过' : '未测得';
-  const modes = { full: '首次初始化', continued: '增量续接', resynced: '手动全量同步', context_check: '远端上下文检查' };
+  const number = new Intl.NumberFormat('en-US');
+  const amount = (value, unit) => Number.isFinite(value) ? `${number.format(value)} ${unit}` : undefined;
+  const bytes = value => amount(value, 'B');
+  const duration = value => value >= 1000 ? `${(value / 1000).toFixed(2)} s` : amount(value, 'ms');
+  const completed = value => value === true ? '是' : value === false ? '否' : undefined;
+  const lookup = (labels, code) => Object.hasOwn(labels, code) ? labels[code] : undefined;
+  const modes = { full: '首次初始化', continued: '增量续接', resynced: '手动全量同步', context_check: '回执检查' };
   const reasons = { first_request: '首次建立映射', matched_history: '沿用已确认历史',
     manual_sync: '用户安排同步', no_host_session: '宿主未提供会话 ID', receipt_check: '核对已保存的同步回执' };
-  const statuses = { running: '请求中', succeeded: '成功', failed: '失败', blocked: '已拦截' };
+  const statuses = { running: ['请求中', 'running'], succeeded: ['成功', 'ok'],
+    failed: ['失败', 'bad'], blocked: ['已拦截', 'warn'] };
+  const failureLabels = {
+    NATIVE_QUOTA_EXHAUSTED: 'Gemini 账号额度不足', NATIVE_QUOTA_INSUFFICIENT: 'Gemini 账号额度不足',
+    BACKEND_RETRY_REQUIRED: '上一笔请求的重试保护已生效',
+    CONTEXT_SYNC_REQUIRED: '本次无法确认安全续接', CONTEXT_CHECK_FAILED: '未确认远端回执',
+    NATIVE_TURN_TIMEOUT: 'Gemini 响应超时', INVALID_TOOL_JSON: '工具回复格式有误',
+  };
+  const contextBlocks = { short_history: '宿主历史短于已确认历史', prefix_mismatch: '已确认历史内容有变化',
+    unmatched_tool_result: '新增部分包含无法确认的消息或工具结果', empty_delta: '宿主尚未提供新增内容' };
+  const deliveries = { detached: '连接断开', reattached: '已重新接入', written: '已写入宿主连接', undelivered: '未写入宿主连接' };
   const identityFailures = { mode_mismatch: '模型模式不符', attribution_mismatch: '归属模型不符',
     fallback: '上游启用回退', provider_reason: '上游报告降级', missing_identity: '缺少身份信息' };
   const attributionModels = { 'gemini-neon': 'Gemini Neon', 'gemini-carbon': 'Gemini Carbon',
-    'gemini-hydrogen': 'Gemini Hydrogen', 'gemini-flash-lite': 'Gemini Flash Lite', unknown: '未知' };
+    'gemini-hydrogen': 'Gemini Hydrogen', 'gemini-flash-lite': 'Gemini Flash Lite' };
+  const thinking = { 0: '关闭', 1: '标准', 2: '深入', 4: '最高' };
+  function textNode(tag, className, text) {
+    const element = document.createElement(tag);
+    if (className) element.className = className;
+    if (text !== undefined) element.textContent = text;
+    return element;
+  }
+  function metrics(fields) {
+    const list = textNode('dl', 'request-metrics');
+    for (const [label, value] of fields) {
+      if (value === undefined || value === null || value === '') continue;
+      const row = document.createElement('div');
+      row.append(textNode('dt', '', label), textNode('dd', '', value));
+      list.append(row);
+    }
+    return list;
+  }
   for (const record of records) {
-    const detail = document.createElement('details');
-    detail.className = 'request-detail';
+    const detail = textNode('details', 'request-detail');
     detail.dataset.requestId = record.id;
     detail.open = openIds.has(record.id);
     const summary = document.createElement('summary');
     const mode = record.mode === 'full' && record.reason === 'manual_sync' ? '手动重新初始化'
-      : modes[record.mode] || (record.providerAttempts === 0 && record.status !== 'running' ? '未发送' : '等待测量');
-    summary.textContent = `#${record.sequence} ${statuses[record.status] || '未知'} · ${mode} · ${bytes(record.sentPromptBytes)} · ${duration(record.totalMs)}`;
-    const grid = document.createElement('dl'); grid.className = 'request-metrics';
-    const fields = [
-      ['时间', record.startedAt ? date(record.startedAt) : '未测得'],
-      ['账号模型 / 思考', `${modelName(record.model)} / ${record.thinking === 2 ? '深入' : '标准'}`],
-      ['请求方式', mode], ['方式原因', reasons[record.reason] || '未测得'],
-      ['发送提示文本', bytes(record.sentPromptBytes)], ['全量对照文本', bytes(record.fullPromptBytes)],
-      ['宿主入站请求', bytes(record.hostBytes)], ['上游请求载荷', bytes(record.actualWireBytes)],
-      ['历史 / 新增消息', pair(record.historyMessages, record.newMessages)],
-      ['历史图片 / 本次附件', pair(record.historyImages, record.newImages)],
-      ['本次图片原始字节', bytes(record.uploadedImageBytes)], ['响应文本', bytes(record.responseBytes)],
-      ['首个响应头', duration(record.firstResponseMs)], ['总耗时', duration(record.totalMs)],
-      ['上游请求次数', number(record.providerAttempts)], ['工具调用数', number(record.toolCalls)],
-      ['模型完成 / 流结束', `${checked(record.modelCompleted)} / ${checked(record.wireEnded)}`],
-      ['上游回退', record.fallback === 1 ? '是' : record.fallback === 0 ? '否' : '未测得'],
-      ['降级原因代码', number(record.downgradeReason)],
-      ['身份校验失败', Object.hasOwn(identityFailures, record.identityFailure) ? identityFailures[record.identityFailure] : '未测得'],
-      ['归属模型', Object.hasOwn(attributionModels, record.attributionModel) ? attributionModels[record.attributionModel] : '未测得'],
-      ['Gemini 会话', record.remoteConversationId || '未测得'],
-      ['同步版本', record.syncVersion ? `v${record.syncVersion}` : '未测得'],
-    ];
-    if (record.code) fields.push(['错误代码', record.code]);
-    if (record.contextSyncPromptBytes != null) fields.push(['同步提示文本', bytes(record.contextSyncPromptBytes)]);
-    if (record.contextCheckPromptBytes != null) fields.push(['检查提示文本', bytes(record.contextCheckPromptBytes)]);
-    if (record.toolProtocolReason) fields.push(['格式错误原因', record.toolProtocolReason]);
-    for (const [label, value] of fields) {
-      const row = document.createElement('div'), term = document.createElement('dt'), description = document.createElement('dd');
-      term.textContent = label; description.textContent = value;
-      row.append(term, description); grid.append(row);
+      : lookup(modes, record.mode) || (record.providerAttempts === 0 && record.status !== 'running' ? '未发送' : '');
+    const [status, tone] = lookup(statuses, record.status) ?? ['未知', ''];
+    const title = textNode('span', 'request-title');
+    title.append(textNode('span', 'request-number', `#${record.sequence}`), textNode('strong', `request-${tone}`, status));
+    if (mode) title.append(textNode('span', 'request-mode', mode));
+    const measures = textNode('span', 'request-measures');
+    for (const value of [bytes(record.sentPromptBytes), duration(record.totalMs)]) {
+      if (value) measures.append(textNode('span', '', value));
     }
-    detail.append(summary, grid); container.append(detail);
+    summary.append(title, measures);
+
+    const expanded = textNode('div', 'request-expanded');
+    const meta = [record.startedAt && date(record.startedAt), record.model && modelName(record.model),
+      lookup(thinking, record.thinking)].filter(Boolean).join(' · ');
+    if (meta) expanded.append(textNode('p', 'request-meta', meta));
+    const brief = metrics([
+      ['上游请求', amount(record.providerAttempts, '次')],
+      ['新增消息', amount(record.newMessages, '条')],
+      ['工具调用', amount(record.toolCalls, '次')],
+    ]);
+    if (brief.children.length) expanded.append(brief);
+    if (record.code) {
+      const problem = textNode('p', `request-problem request-${tone}`);
+      problem.append(textNode('span', '', lookup(failureLabels, record.code) || humanError(record.code)));
+      const copyText = [record.code, record.causeCode].filter(Boolean).join(' / ');
+      const copy = rowButton('复制错误代码', async () => {
+        try {
+          await window.navigator.clipboard.writeText(copyText);
+          copy.textContent = '已复制';
+        } catch { copy.replaceWith(textNode('code', '', copyText)); }
+      }, 'request-copy');
+      problem.append(copy);
+      expanded.append(problem);
+    }
+
+    const groups = [
+      ['传输与响应', [
+        ['宿主入站', bytes(record.hostBytes)], ['全量文本对照', bytes(record.fullPromptBytes)],
+        ['实际出站载荷', bytes(record.actualWireBytes)], ['首个响应头', amount(record.firstResponseMs, 'ms')],
+        ['响应文本', bytes(record.responseBytes)], ['模型完成', completed(record.modelCompleted)],
+        ['响应流结束', completed(record.wireEnded)], ['宿主交付', lookup(deliveries, record.delivery)],
+        ['同步提示文本', bytes(record.contextSyncPromptBytes)], ['检查提示文本', bytes(record.contextCheckPromptBytes)],
+      ]],
+      ['上下文', [
+        ['历史消息', record.expectedHistoryMessages == null ? amount(record.historyMessages, '条') : undefined],
+        ['已确认前缀 / 入站消息', Number.isFinite(record.expectedHistoryMessages) && Number.isFinite(record.historyMessages)
+          ? `${number.format(record.expectedHistoryMessages)} / ${number.format(record.historyMessages)}` : undefined],
+        ['本次附件', record.newImages > 0 ? amount(record.newImages, '项') : undefined],
+        ['附件原始大小', record.uploadedImageBytes > 0 ? bytes(record.uploadedImageBytes) : undefined],
+        ['Gemini 会话', record.remoteConversationId], ['同步版本', record.syncVersion > 0 ? `v${record.syncVersion}` : undefined],
+        ['方式原因', ['matched_history', 'first_request'].includes(record.reason) ? undefined : lookup(reasons, record.reason)],
+      ]],
+      ['失败线索', [
+        ['错误代码', record.code], ['具体原因', record.causeCode], ['拦截原因', lookup(contextBlocks, record.contextBlockReason)],
+        ['模型校验', lookup(identityFailures, record.identityFailure)], ['归属模型', lookup(attributionModels, record.attributionModel)],
+        ['上游回退', record.fallback === 1 ? '是' : undefined],
+        ['降级原因码', record.downgradeReason > 0 ? String(record.downgradeReason) : undefined],
+        ['工具格式', record.toolProtocolReason],
+      ]],
+    ];
+    const diagnosticBody = textNode('div', 'request-diagnostic-groups');
+    for (const [label, fields] of groups) {
+      const list = metrics(fields);
+      if (!list.children.length) continue;
+      const group = textNode('section', 'request-diagnostic-group');
+      group.append(textNode('h4', '', label), list);
+      diagnosticBody.append(group);
+    }
+    const diagnostics = textNode('details', 'request-diagnostics');
+    diagnostics.open = openDiagnostics.has(record.id);
+    diagnostics.append(textNode('summary', '', '查看诊断'), diagnosticBody);
+    if (diagnosticBody.children.length) expanded.append(diagnostics);
+    detail.append(summary, expanded);
+    container.append(detail);
   }
   if (!records.length) {
     const empty = document.createElement('p'); empty.className = 'hint'; empty.textContent = '尚无逐次记录；下一次请求会自动显示测量结果。';
@@ -199,7 +301,7 @@ function renderMapping() {
   $('mapping-help').textContent = !conversationId ? '在 Antigravity 会话中打开面板后查看映射。'
     : !saved ? '先保存接管账号和模型，发送时建立对应映射。'
     : mapping?.syncPending ? '下次发送时完整同步最新上下文，成功后恢复增量。'
-    : mapping?.canAutoCheckContext ? '下次发送可先检查远端回执，再从已确认进度继续。'
+    : mapping?.blockedReason === 'history_changed' ? '已保留上次同步进度。宿主历史重新匹配时会继续增量；历史确实变更时可安排同步。'
     : mapping?.blockedReason === 'context_check_failed' ? '远端回执未确认。可手动再检查一次，或选择重新同步。'
     : mapping?.status === 'mapped' ? '历史匹配时只发送增量。怀疑上下文缺失时，可手动安排同步。'
     : mapping?.status === 'busy' ? '当前请求处理中，完成后更新映射。'
@@ -329,7 +431,8 @@ function renderButtons() {
   const mapping = currentMapping(), needsSync = needsRecoverySync(mapping);
   $('check-context').hidden = !mapping?.canCheckContext;
   $('check-context').disabled = !canResetMapping() || !mapping?.canCheckContext;
-  $('retry').hidden = !state.lastError || mapping?.syncPending === true;
+  $('retry').hidden = !state.lastError || state.lastError.notSent === true || mapping?.syncPending === true
+    || Boolean(conversationId && state.lastError.conversationId !== conversationId);
   $('retry').textContent = needsSync ? '重新同步' : '允许重试';
   $('retry').disabled = working || !canSwitch || (needsSync && (!canResetMapping() || mapping.syncPending));
   $('reset-mapping').disabled = !canResetMapping();
@@ -449,13 +552,33 @@ function badge(text, variant = '') {
   return el;
 }
 
-function renderAccountQuota(account) {
+function quotaSlotRank(raw) {
+  const key = String(raw?.label || '').trim().toLowerCase();
+  if (key === 'current usage' || key === '当前窗口' || key.includes('5h') || key.includes('current')) return 0;
+  if (key === 'weekly limit' || key === '周窗口' || key.includes('7d') || key.includes('week')) return 1;
+  return 2;
+}
+
+function compactCountdown(value, now = Date.now()) {
+  const end = Date.parse(value);
+  if (!Number.isFinite(end)) return '—';
+  if (end <= now) return '待刷新';
+  const minutes = Math.ceil((end - now) / 60000);
+  const days = Math.floor(minutes / 1440), hours = Math.floor(minutes % 1440 / 60), rest = minutes % 60;
+  if (days) return `${days}天${hours ? `${hours}时` : ''}`;
+  if (hours) return `${hours}时${rest ? `${rest}分` : ''}`;
+  return `${rest}分`;
+}
+
+function quotaColor(remaining) {
+  const hue = remaining <= 50 ? remaining * 1.02 : 51 + (remaining - 50) * 1.78;
+  return `hsl(${hue.toFixed(2)} 70% 51%)`;
+}
+
+function renderAccountQuota(account, previous, current) {
   const quota = account.quota;
   const box = document.createElement('div');
   box.className = 'account-quota';
-
-  const head = document.createElement('div');
-  head.className = 'account-quota-head';
 
   const meta = document.createElement('div');
   meta.className = 'account-quota-meta';
@@ -469,60 +592,65 @@ function renderAccountQuota(account) {
     freshnessEl.className = 'freshness neutral';
     freshnessEl.textContent = '尚未采集';
   }
-  meta.append(badge(tierLabel(account.subscription?.tier)), freshnessEl);
-
-  const isRefreshing = refreshingAccounts.has(account.id);
-  const refreshBtn = rowButton(isRefreshing ? '刷新中…' : '↻ 刷新', () => refreshAccountQuota(account.id), 'quota-refresh-btn');
-  refreshBtn.disabled = working || isRefreshing;
-  refreshBtn.setAttribute('aria-label', `刷新 ${name(account)} 的额度`);
-  head.append(meta, refreshBtn);
-  box.append(head);
+  const tier = tierLabel(account.subscription?.tier);
+  const tierTone = tier === 'Pro' ? 'pro' : tier === 'Ultra' ? 'ultra' : 'free';
+  meta.append(badge(tier, `badge-tier badge-tier-${tierTone}`), freshnessEl);
+  box.append(meta);
 
   const rows = quota?.usageRows || [];
-  if (rows.length) {
-    const windows = document.createElement('div');
-    windows.className = 'account-quota-windows';
-    for (const raw of rows) {
-      const view = quotaView(raw);
-      const win = document.createElement('div');
-      win.className = 'quota-window';
+  const windows = document.createElement('div');
+  windows.className = 'account-quota-windows';
+  for (const [slot, windowLabel] of ['5H', '7D'].entries()) {
+    const view = quotaView(rows.find(raw => quotaSlotRank(raw) === slot));
+    current[slot] = view.percent;
+    const win = document.createElement('div');
+    win.className = 'quota-window';
+    const fullTime = countdown(view.refreshAt) + (view.refreshAt ? ` · ${date(view.refreshAt)}` : '');
+    win.setAttribute('title', `${windowLabel} · ${view.text} · ${fullTime}`);
 
-      const winHead = document.createElement('div');
-      winHead.className = 'quota-window-head';
-      const label = document.createElement('span');
-      label.textContent = view.label;
-      const percent = document.createElement('strong');
-      percent.textContent = view.text;
-      winHead.append(label, percent);
+    const label = document.createElement('span');
+    label.className = 'quota-label';
+    label.textContent = windowLabel;
 
-      const track = document.createElement('div');
-      track.className = 'quota-track' + (view.percent === null ? ' unknown' : '');
-      if (view.percent !== null) {
-        const fill = document.createElement('div');
-        fill.className = 'quota-fill' + (view.percent >= 85 ? ' high' : '');
-        fill.style.width = view.percent + '%';
-        track.append(fill);
+    const track = document.createElement('div');
+    track.className = 'quota-track' + (view.percent === null ? ' unknown' : '');
+    track.setAttribute('aria-hidden', 'true');
+    const percent = document.createElement('strong');
+    percent.className = 'quota-percent';
+    percent.textContent = view.text;
+    if (view.percent !== null) {
+      const fill = document.createElement('div');
+      const color = quotaColor(view.percent);
+      fill.className = 'quota-fill';
+      fill.style.width = `${view.percent}%`;
+      fill.style.backgroundColor = color;
+      percent.style.color = `color-mix(in srgb, ${color} 66%, var(--text))`;
+      track.append(fill);
+      const prior = previous?.[slot];
+      if (Number.isFinite(prior) && prior !== view.percent
+        && !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+        const options = { duration: 260, easing: 'ease-out' };
+        fill.animate?.([{ width: `${prior}%`, backgroundColor: quotaColor(prior) },
+          { width: fill.style.width, backgroundColor: color }], options);
+        percent.animate?.([{ color: `color-mix(in srgb, ${quotaColor(prior)} 66%, var(--text))` },
+          { color: percent.style.color }], options);
       }
-
-      const time = document.createElement('div');
-      time.className = 'quota-time';
-      time.textContent = countdown(view.refreshAt) + (view.refreshAt ? ` · ${date(view.refreshAt)}` : '');
-
-      win.append(winHead, track, time);
-      windows.append(win);
     }
-    box.append(windows);
-  } else {
-    const empty = document.createElement('p');
-    empty.className = 'account-quota-empty';
-    empty.textContent = '尚未获得可显示的官方额度，可点击右上角手动刷新。';
-    box.append(empty);
-  }
 
+    const time = document.createElement('span');
+    time.className = 'quota-time';
+    time.textContent = compactCountdown(view.refreshAt);
+
+    win.append(label, track, percent, time);
+    windows.append(win);
+  }
+  box.append(windows);
   return box;
 }
 
 function renderAccounts() {
+  const previousQuota = displayedQuota;
+  displayedQuota = new Map();
   const list = $('accounts-list'); list.replaceChildren();
   if (!state?.accounts?.length) {
     const empty = document.createElement('p');
@@ -539,16 +667,25 @@ function renderAccounts() {
 
     const top = document.createElement('div'); top.className = 'account-head';
     const titleGroup = document.createElement('div'); titleGroup.className = 'account-title-group';
-    const title = document.createElement('span'); title.className = 'account-name'; title.textContent = name(account);
+    const displayName = name(account);
+    const title = document.createElement('span'); title.className = 'account-name'; title.textContent = displayName;
     titleGroup.append(title);
+    if (account.email && account.email !== displayName) {
+      const email = document.createElement('span');
+      email.className = 'account-email';
+      email.textContent = account.email;
+      titleGroup.append(email);
+    }
     if (isSelected) titleGroup.append(badge('当前配置', 'badge-accent'));
 
     const status = badge(account.status === 'ready' ? '已授权' : '需重新授权', account.status === 'ready' ? 'badge-ok' : 'badge-warn');
     top.append(titleGroup, status);
 
-    const email = document.createElement('div'); email.className = 'account-email'; email.textContent = account.email;
-
     const actions = document.createElement('div'); actions.className = 'account-actions';
+    const isRefreshing = refreshingAccounts.has(account.id);
+    const refreshBtn = rowButton(isRefreshing ? '刷新中…' : '刷新额度', () => refreshAccountQuota(account.id), 'quota-refresh-btn');
+    refreshBtn.disabled = working || isRefreshing;
+    refreshBtn.setAttribute('aria-label', `刷新 ${displayName} 的额度`);
     actions.append(
       rowButton('修改备注', () => {
         editAccountId = account.id;
@@ -556,15 +693,18 @@ function renderAccounts() {
         $('edit-dialog').showModal();
         $('edit-note').focus();
       }),
+      refreshBtn,
       rowButton('重新授权', () => openLogin(account)),
-      rowButton('移除', () => {
+      rowButton('移除账号', () => {
         removeAccountId = account.id;
-        $('remove-account-label').textContent = name(account) + ' · ' + account.email;
+        $('remove-account-label').textContent = displayName + ' · ' + account.email;
         $('remove-dialog').showModal();
       }),
     );
 
-    row.append(top, email, renderAccountQuota(account), actions);
+    const currentQuota = [];
+    displayedQuota.set(account.id, currentQuota);
+    row.append(top, renderAccountQuota(account, previousQuota.get(account.id), currentQuota), actions);
     list.append(row);
   }
 }
@@ -579,6 +719,7 @@ async function refreshAccountQuota(accountId, { silent = false } = {}) {
     if (!silent) notice(humanError(codeOf(error)), true);
   } finally {
     refreshingAccounts.delete(accountId);
+    if (state) renderAccounts();
     await load();
   }
 }
@@ -681,7 +822,7 @@ $('mode-toggle').onclick = () => {
 };
 
 $('retry').onclick = () => {
-  if (currentMapping()?.syncPending) return;
+  if (currentMapping()?.syncPending || (conversationId && state.lastError?.conversationId !== conversationId)) return;
   if (needsRecoverySync(currentMapping())) return queueContextSync();
   return action(() => api('/api/retry', { ...(conversationId ? { conversationId } : {}) }), '已允许重试，请在原聊天框继续发送消息。');
 };
@@ -712,10 +853,11 @@ $('check-context').onclick = () => {
   const mapping = currentMapping();
   if (!canResetMapping() || !mapping?.canCheckContext) return;
   const { accountId, conversationId, model, thinking, geminiConversationId } = mapping;
-  return action(() => api('/api/mapping/check', { accountId, conversationId, model, thinking, geminiConversationId }),
-    mapping.blockedReason === 'history_changed'
-      ? '远端已确认保存过上下文。当前宿主历史仍需核对。'
-      : '已确认远端上下文回执，沿用本机已确认的同步进度。');
+  return action(async () => {
+    try { await api('/api/mapping/check', { accountId, conversationId, model, thinking, geminiConversationId }); }
+    catch (error) { await load(); throw error; }
+  },
+    '远端已确认保存过上下文；上次请求的执行结果仍需单独确认。');
 };
 $('add-account').onclick = () => openLogin();
 
@@ -856,6 +998,8 @@ function pollVisible() {
   }
 }
 document.addEventListener('visibilitychange', pollVisible);
+$('check-updates').onclick = () => checkUpdates(true);
+void checkUpdates();
 setInterval(() => { if (!document.hidden && state) renderAccounts(); }, 15000);
 await load();
 await fetchInitialQuotas();
