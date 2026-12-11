@@ -6,7 +6,7 @@
 
 在 Antigravity 原来的会话中使用已授权 Gemini 账号，通过面板手动切换推理通道。
 
-当前版本为 `v1.3.1`，包含持久会话映射、增量续接和请求日志。当前验证目标为 macOS 上的官方 Antigravity 2.39.0。插件使用本地 Sidecar 接口，宿主更新后需要重新验证兼容性。
+当前验证包版本为 `v1.3.2-win.1`，包含持久会话映射、增量续接和请求日志。当前验证目标为 macOS 上的官方 Antigravity 2.39.0。插件使用本地 Sidecar 接口，宿主更新后需要重新验证兼容性。
 
 版本变化见 [更新记录](CHANGELOG.md)，实测范围见 [验证记录](docs/VALIDATION.md)。这是独立开发的兼容插件，与 Google 无隶属关系。
 
@@ -39,6 +39,13 @@ agy plugin enable gemini-bridge-for-antigravity
 这是原生 Sidecar 插件，使用本地目录或 GitHub 插件分发方式；不能当作 VS Code 的 VSIX 安装。当前宿主的 Marketplace 插件包不分发 Sidecar。
 
 当前官方 App 会使用自身附带的 Node 运行插件，不要求另行安装 Node。源码开发和打包需要 Node 22 以上；打包脚本需要 `zip`，包检查使用 `unzip`。
+
+Windows 验证包可在资源管理器解压，再用 PowerShell 将解压后的插件目录传给 `agy plugin install`。安装和运行无需 Unix `zip` 命令。Windows 启动时通过系统自带的 Windows PowerShell 查询宿主进程，安装与接管全流程仍待 Windows 实机验证。
+
+```powershell
+agy plugin install ".\gemini-bridge-for-antigravity"
+agy plugin enable gemini-bridge-for-antigravity
+```
 
 也可以从源码安装：
 

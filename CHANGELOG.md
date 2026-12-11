@@ -1,5 +1,10 @@
 # 更新记录
 
+## v1.3.2-win.1 — Windows 预发布
+
+- Windows 下使用系统自带的 PowerShell 查询 Antigravity 父进程的原生服务地址。
+- 通过模拟 Windows 参数的回归测试。Windows 实机安装、Sidecar 启动和接管仍待验证。
+
 ## v1.3.1 — 2026-12-11
 
 - 修复 Antigravity 只标记第一个并行工具调用时的续接误判。已有映射可在允许重试后重新校验，并继续增量发送。
