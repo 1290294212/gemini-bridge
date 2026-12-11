@@ -64,7 +64,10 @@ export async function packagePlugin({ root = defaultRoot, outputDir } = {}) {
     }
     for (const [archive, files] of [[runtime, runtimeFiles], [source, sourceFiles]]) {
       await fs.rm(archive, { force: true });
-      execFileSync('zip', ['-q', '-X', archive, '-@'], {
+      // Windows ships bsdtar, which selects ZIP output from the extension.
+      const windows = process.platform === 'win32';
+      execFileSync(windows ? 'tar.exe' : 'zip',
+        windows ? ['-a', '-cf', archive, '-T', '-'] : ['-q', '-X', archive, '-@'], {
         cwd: staging, input: files.map(file => distributionName + '/' + file).join('\n') + '\n',
         stdio: ['pipe', 'pipe', 'pipe'],
       });

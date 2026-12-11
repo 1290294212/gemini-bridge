@@ -46,7 +46,7 @@ test('vault rejects traversal and symlink targets without changing the target', 
 
 test('vault rejects symlink data directories and oversized or malformed records', async t => {
   const { root, vault } = await fixture(t);
-  await fs.symlink(path.join(root, 'private'), path.join(root, 'alias'));
+  await fs.symlink(path.join(root, 'private'), path.join(root, 'alias'), process.platform === 'win32' ? 'junction' : 'dir');
   await assert.rejects(createVault({ dataDir: path.join(root, 'alias') }), { code: 'UNSAFE_CREDENTIAL_PATH' });
   await assert.rejects(vault.write(ID, { oversized: 'x'.repeat(1024 * 1024) }), { code: 'CREDENTIAL_STORE_INVALID' });
   await fs.writeFile(path.join(root, 'private', 'accounts', `${ID}.json`), 'not json');

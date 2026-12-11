@@ -4,7 +4,9 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import http2 from 'node:http2';
-import { createHost, publicError } from '../src/host.mjs';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { createHost, discoverNativeUrl, publicError } from '../src/host.mjs';
 import { ContinuationStore } from '../src/continuation.mjs';
 import { createGemini } from '../src/gemini.mjs';
 import { createRpc, stringField, decodeSummaries, decodeStatus } from '../src/rpc.mjs';
@@ -35,6 +37,49 @@ async function fixture(t, options={}) {
   const envelope=cid=>({request:{contents:[{role:'user',parts:[{text:'hello'}]}],labels:{cascade_id:cid,last_execution_id:'unreliable'},sessionId:'not-a-conversation'},model:'native'});
   return {host,dataDir,statuses,routes,calls,cancelCalls,list,accounts,rpc,select,post,envelope};
 }
+test('Windows discovers the native endpoint using the parent PID and Windows PowerShell', async () => {
+  const endpoint = await discoverNativeUrl({
+    platform: 'win32',
+    parentPid: 4321,
+    runCommand: async (file, args, options) => {
+      assert.equal(path.win32.basename(file).toLowerCase(), 'powershell.exe');
+      assert.ok(args.includes('-NoProfile'));
+      assert.match(args.at(-1), /Get-CimInstance -ClassName Win32_Process -Filter 'ProcessId = 4321'/);
+      assert.equal(options.windowsHide, true);
+      return { stdout: `"C:\\Program Files\\Antigravity\\language_server.exe" "--cloud_code_endpoint=${nativeUrl}"\r\n` };
+    },
+  });
+  assert.equal(endpoint, nativeUrl);
+});
+
+test('discovers the endpoint from a real process on the current operating system', async t => {
+  const child = spawn(process.execPath, ['-e', 'process.stdout.write("ready"); setInterval(() => {}, 1000)',
+    '--', `--cloud_code_endpoint=${nativeUrl}`], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+  const exit = once(child, 'exit');
+  t.after(async () => { if (child.exitCode === null && child.signalCode === null) child.kill(); await exit; });
+  await once(child.stdout, 'data');
+  assert.equal(await discoverNativeUrl({ parentPid: child.pid }), nativeUrl);
+});
+
+test('native endpoint discovery retains Unix lookup and rejects missing or foreign endpoints', async () => {
+  assert.equal(await discoverNativeUrl({
+    platform: 'darwin', parentPid: 42,
+    runCommand: async (file, args) => {
+      assert.equal(file, 'ps');
+      assert.deepEqual(args, ['-p', '42', '-o', 'command=']);
+      return { stdout: `language_server --cloud_code_endpoint "${nativeUrl}"` };
+    },
+  }), nativeUrl);
+  for (const stdout of ['', 'host --cloud_code_endpoint=https://example.com',
+    `host "--cloud_code_endpoint=${nativeUrl}"suffix`]) {
+    await assert.rejects(discoverNativeUrl({ parentPid: 42, platform: 'win32',
+      runCommand: async () => ({ stdout }) }), { code: 'NATIVE_ENDPOINT_UNAVAILABLE' });
+  }
+  await assert.rejects(discoverNativeUrl({ platform: 'win32', parentPid: '42 OR 1=1',
+    runCommand: async () => assert.fail('invalid PID must not be interpolated') }),
+  { code: 'NATIVE_ENDPOINT_UNAVAILABLE' });
+});
+
 test('starts off, restores native first, and persists global takeover config',async t=>{
   const f=await fixture(t);assert.deepEqual(f.routes,[nativeUrl]);
   let s=await f.host.state({conversationId:C1});assert.equal(s.enabled,false);assert.equal(s.binding,null);
@@ -42,7 +87,9 @@ test('starts off, restores native first, and persists global takeover config',as
   s=await f.select();assert.equal(s.binding.accountId,A);assert.equal(s.binding.revision,1);
   assert.equal((await f.host.state({conversationId:C2})).binding.accountId,A);
   const disk=await fs.readFile(path.join(f.dataDir,'host-state.json'),'utf8');assert.ok(!disk.includes('SECRET'));assert.ok(!disk.includes(f.host.proxyUrl));
-  assert.equal((await fs.stat(path.join(f.dataDir,'host-state.json'))).mode&0o777,0o600);
+  if (process.platform !== 'win32') {
+    assert.equal((await fs.stat(path.join(f.dataDir,'host-state.json'))).mode&0o777,0o600);
+  }
 });
 test('global takeover routes existing and new conversations automatically and blocks switching while any host turn is busy',async t=>{
   const f=await fixture(t);await f.select();await f.host.mode({enabled:true,conversationId:C1});
@@ -649,12 +696,15 @@ test('JSON parser reason survives in safe failure status while blocked retry mak
   } } });
   await f.select(); await f.host.mode({ enabled: true, conversationId: C1 });
   const response = await f.post(f.envelope(C1)); assert.equal(response.status, 502);
+  assert.equal((await response.json()).error.toolProtocolReason, 'invalid_escape');
   const state = await f.host.state({ conversationId: C1 });
   assert.equal(state.lastError.toolProtocolReason, 'invalid_escape');
   assert.ok(!JSON.stringify(state).includes('private-reply-content'));
   const retry = await f.post(f.envelope(C1));
   assert.equal(retry.status, 409);
-  assert.equal((await retry.json()).error.causeCode, 'INVALID_TOOL_JSON');
+  const blocked = (await retry.json()).error;
+  assert.equal(blocked.causeCode, 'INVALID_TOOL_JSON');
+  assert.equal(blocked.toolProtocolReason, 'invalid_escape');
   assert.equal(calls, 1);
 });
 

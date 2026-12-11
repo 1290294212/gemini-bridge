@@ -507,6 +507,19 @@ test('JSON code framing never accepts malformed escapes, duplicate keys, extra b
     JSON.stringify(toolMessage([call('undeclared_tool')])) + '\n```' })).gemini.generate('a', body()), code('UNDECLARED_TOOL'));
 });
 
+test('CRLF code fences preserve Windows tool paths and escaped CRLF inside JSON strings', async () => {
+  const actual = { ...args, TaskName: String.raw`C:\Users\Example\project\file.txt`,
+    Metadata: { multiline: 'line one\r\nline two' } };
+  const json = JSON.stringify(toolMessage([call('manage_task', actual)]), null, 2).replaceAll('\n', '\r\n');
+  const { gemini } = fake(complete(undefined, { content: ' \r\n```json\r\n' + json + '\r\n```\r\n' }));
+  const response = await gemini.generate('a', body());
+  assert.deepEqual(plain(response.response.candidates[0].content.parts[0].functionCall.args), actual);
+
+  const invalid = '```json\r\n{"role":"assistant","content":"raw\r\nnewline"}\r\n```';
+  await assert.rejects(fake(complete(undefined, { content: invalid })).gemini.generate('a', body()),
+    error => error.code === 'INVALID_TOOL_JSON' && error.nativeEvidence.toolProtocolReason === 'raw_newline_in_string');
+});
+
 test('enforces host tool choice and preserves all offered schemas under allowed-name restrictions', async () => {
   const input = body();
   input.toolConfig = { functionCallingConfig: { mode: 'ANY', allowedFunctionNames: ['manage_task'] } };

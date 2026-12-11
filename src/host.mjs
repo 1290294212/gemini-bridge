@@ -76,10 +76,13 @@ export function publicError(error) {
   };
   const causeCode = code === 'BACKEND_RETRY_REQUIRED' && PUBLIC_CODES.has(error?.causeCode)
     && error.causeCode !== 'BACKEND_RETRY_REQUIRED' ? error.causeCode : undefined;
+  const toolProtocolReason = (code === 'INVALID_TOOL_JSON' || causeCode === 'INVALID_TOOL_JSON')
+    && TOOL_JSON_REASONS.includes(error?.toolProtocolReason) ? error.toolProtocolReason : undefined;
   return {
     status,
     body: { error: { code, message: messages[code] ?? '操作未完成，请检查状态后重试。',
-      ...(causeCode ? { causeCode } : {}) } },
+      ...(causeCode ? { causeCode } : {}),
+      ...(toolProtocolReason ? { toolProtocolReason } : {}) } },
   };
 }
 
@@ -167,14 +170,30 @@ export function validateNativeUrl(value) {
   } catch { throw fault('NATIVE_ENDPOINT_UNAVAILABLE', 503); }
 }
 
-export async function discoverNativeUrl({ parentPid = process.ppid, readParentCommand } = {}) {
+async function parentCommand(parentPid, platform, runCommand) {
+  const options = { maxBuffer: 262144, timeout: 3000 };
+  if (platform === 'win32') {
+    const powershell = path.win32.join(process.env.SystemRoot || 'C:\\Windows',
+      'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const query = `(Get-CimInstance -ClassName Win32_Process -Filter 'ProcessId = ${parentPid}' -ErrorAction Stop).CommandLine`;
+    const { stdout } = await runCommand(powershell,
+      ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', query],
+      { ...options, windowsHide: true, timeout: 10000 });
+    return stdout;
+  }
+  const { stdout } = await runCommand('ps', ['-p', String(parentPid), '-o', 'command='], options);
+  return stdout;
+}
+
+export async function discoverNativeUrl({
+  parentPid = process.ppid, readParentCommand, platform = process.platform, runCommand = execFileAsync,
+} = {}) {
   try {
+    if (!Number.isSafeInteger(parentPid) || parentPid < 1) throw Error();
     const command = readParentCommand ? await readParentCommand(parentPid)
-      : (await execFileAsync('ps', ['-p', String(parentPid), '-o', 'command='], {
-        maxBuffer: 262144, timeout: 3000,
-      })).stdout;
-    const match = command.match(/(?:^|\s)--cloud_code_endpoint(?:=|\s+)(?:"([^"\s]+)"|'([^'\s]+)'|([^\s]+))/);
-    return validateNativeUrl(match?.[1] ?? match?.[2] ?? match?.[3]);
+      : await parentCommand(parentPid, platform, runCommand);
+    const match = command.match(/(?:^|\s)(?:"--cloud_code_endpoint=([^"\s]+)"|--cloud_code_endpoint(?:=|\s+)(?:"([^"\s]+)"|'([^'\s]+)'|([^\s"']+)))(?=\s|$)/);
+    return validateNativeUrl(match?.slice(1).find(value => value !== undefined));
   } catch { throw fault('NATIVE_ENDPOINT_UNAVAILABLE', 503); }
 }
 
@@ -536,6 +555,7 @@ export async function createHost({
           requestId = requestLog.start({ ...binding, conversationId: cid, hostBytes: Buffer.byteLength(JSON.stringify(body.request)) });
           if (circuits.has(cid)) throw Object.assign(fault('BACKEND_RETRY_REQUIRED', 409), {
             causeCode: errors.get(cid)?.code,
+            toolProtocolReason: errors.get(cid)?.toolProtocolReason,
           });
           await checkUnlocked(binding.accountId);
           await account(binding.accountId);
@@ -567,7 +587,7 @@ export async function createHost({
           const reason = error?.nativeEvidence?.toolProtocolReason;
           errors.set(cid, { code, at: new Date(now()).toISOString(), conversationId: cid,
             ...(TOOL_JSON_REASONS.includes(reason) ? { toolProtocolReason: reason } : {}) });
-          throw fault(code, controller.signal.aborted ? 499 : 502);
+          throw Object.assign(fault(code, controller.signal.aborted ? 499 : 502), { toolProtocolReason: reason });
         }
         const toolNames = (result.response?.candidates ?? [])
           .flatMap(candidate => (candidate.content?.parts ?? [])

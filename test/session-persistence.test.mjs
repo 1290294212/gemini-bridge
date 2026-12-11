@@ -194,7 +194,7 @@ test('symlink checkpoint files and session directories fail closed without chang
       } else {
         const target = path.join(root, 'relocated-sessions');
         await fs.rename(path.join(dataDir, 'sessions'), target);
-        await fs.symlink(target, path.join(dataDir, 'sessions'));
+        await fs.symlink(target, path.join(dataDir, 'sessions'), process.platform === 'win32' ? 'junction' : 'dir');
         await assert.rejects(reopen(dataDir), error => error.code?.startsWith('CONTINUATION_STORAGE_'));
         assert.equal((await filenames(path.join(target, 'accounts'))).length, 1);
       }

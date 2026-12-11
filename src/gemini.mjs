@@ -124,8 +124,8 @@ export function prepareRequest(nativeBody) {
 export function decodeAssistant(text, prepared) {
   // Accept only our exact framing (or legacy bare JSON), never search arbitrary
   // prose for code, repair escapes, or reinterpret source-code characters.
-  const payload = typeof text === 'string' && text.startsWith('```json\n') && text.endsWith('\n```')
-    ? text.slice(8, -4) : text;
+  const framed = typeof text === 'string' ? /^[ \t\r\n]*```json\r?\n([\s\S]*)\r?\n```[ \t\r\n]*$/.exec(text) : null;
+  const payload = framed ? framed[1] : text;
   const message = parseBoundedJson(payload, { status: 502 });
   if (!plainObject(message) || message.role !== 'assistant' ||
     Object.keys(message).some(key => !['role', 'content', 'tool_calls'].includes(key)) ||

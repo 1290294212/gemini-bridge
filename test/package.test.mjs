@@ -6,6 +6,12 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { packagePlugin } from '../scripts/package.mjs';
 
+function archiveEntries(filename) {
+  const windows = process.platform === 'win32';
+  return execFileSync(windows ? 'tar.exe' : 'unzip',
+    windows ? ['-tf', filename] : ['-Z1', filename], { encoding: 'utf8' }).trim().split(/\r?\n/);
+}
+
 test('independent archives contain runtime closure and licenses, without developer state or credentials', async () => {
   const temporary = await fs.mkdtemp(path.join(os.tmpdir(), 'gemini-package-'));
   try {
@@ -31,7 +37,7 @@ test('independent archives contain runtime closure and licenses, without develop
     const result = await packagePlugin({ root, outputDir });
     assert.equal(result.version, '1.0.2');
     assert.equal(path.basename(result.runtime), 'gemini-bridge-for-antigravity-1.0.2.zip');
-    const names = execFileSync('unzip', ['-Z1', result.runtime], { encoding: 'utf8' }).trim().split('\n');
+    const names = archiveEntries(result.runtime);
     const prefix = 'gemini-bridge-for-antigravity/';
     assert.ok(names.includes(prefix + 'src/main.mjs'));
     assert.ok(names.includes(prefix + 'assets/gemini.svg'));
@@ -39,7 +45,7 @@ test('independent archives contain runtime closure and licenses, without develop
     assert.ok(names.includes(prefix + 'LICENSE'));
     assert.ok(names.includes(prefix + 'THIRD_PARTY_NOTICES.md'));
     assert.ok(!names.some(name => name.includes('/test/') || name.includes('/scripts/') || name.includes('/private/')));
-    const sourceNames = execFileSync('unzip', ['-Z1', result.source], { encoding: 'utf8' }).trim().split('\n');
+    const sourceNames = archiveEntries(result.source);
     assert.ok(sourceNames.includes(prefix + 'test/example.test.mjs'));
     assert.ok(sourceNames.includes(prefix + 'assets/gemini.svg'));
     assert.ok(!sourceNames.some(name => /private|oauth-tokens/.test(name)));
