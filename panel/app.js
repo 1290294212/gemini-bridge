@@ -1043,6 +1043,79 @@ $('confirm-remove').onclick = () => action(async () => {
   lastAccountsKey = ''; editingSelection = false;
 }, '本机账号已移除。');
 
+const networkLabels = { good: '正常', slow: '延迟偏高', high: '高延迟', timeout: '超时', offline: '不可达' };
+const networkServices = {
+  'https://www.googleapis.com/oauth2/v4/token': 'Google 授权刷新',
+  'https://oauth2.googleapis.com/token': 'Google OAuth',
+  'https://accounts.google.com': 'Google 登录',
+  'https://api.github.com': 'GitHub API',
+};
+const regionNames = new Intl.DisplayNames(['zh-CN'], { type: 'region' });
+let networkRequest;
+function showNetwork(sample) {
+  const rows = Array.isArray(sample.rows) ? sample.rows : [];
+  const primary = rows[0];
+  const region = /^[A-Z]{2}$/.test(sample.region) ? regionNames.of(sample.region) : '归属地未知';
+  const ip = sample.ip || 'IP 未知';
+  $('network-strip').dataset.tone = primary?.status || 'unknown';
+  $('network-status').textContent = primary ? (networkLabels[primary.status] || '未知') +
+    (Number.isFinite(primary.ms) ? ` · ${primary.ms} ms` : '') : '检测失败';
+  $('network-identity').textContent = `${ip} · ${region}`;
+  $('network-ip').textContent = ip;
+  $('network-region').textContent = region;
+  $('network-rows').replaceChildren();
+  for (const row of rows) {
+    const tr = document.createElement('tr');
+    tr.dataset.tone = row.status;
+    const address = document.createElement('td');
+    const service = document.createElement('strong');
+    service.textContent = networkServices[row.url] || 'HTTPS 服务';
+    const url = document.createElement('small');
+    url.textContent = row.url.replace(/^https:\/\//, '');
+    url.title = row.url;
+    address.append(service, url);
+    const status = document.createElement('td');
+    const badge = document.createElement('span');
+    badge.className = 'network-badge';
+    badge.textContent = networkLabels[row.status] || '未知';
+    status.append(badge);
+    const latency = document.createElement('td');
+    latency.textContent = Number.isFinite(row.ms) ? `${row.ms} ms` : '—';
+    tr.append(address, status, latency);
+    $('network-rows').append(tr);
+  }
+}
+function checkNetwork(force = false) {
+  if (networkRequest) return networkRequest;
+  $('network-recheck').disabled = true;
+  $('network-refresh').disabled = true;
+  $('network-refresh').setAttribute('aria-busy', 'true');
+  $('network-caption').textContent = '正在检测四个端点…';
+  networkRequest = api('/api/network/check', { force }).then(sample => {
+    showNetwork(sample);
+    $('network-caption').textContent = 'HTTPS 响应耗时 · 5 秒超时';
+  }).catch(() => {
+    showNetwork({});
+    $('network-caption').textContent = '本次检测失败，请重试。';
+  }).finally(() => {
+    $('network-recheck').disabled = false;
+    $('network-refresh').disabled = false;
+    $('network-refresh').setAttribute('aria-busy', 'false');
+    networkRequest = null;
+  });
+  return networkRequest;
+}
+function openNetwork() {
+  if (!$('network-dialog').open) $('network-dialog').showModal();
+  void checkNetwork(true);
+}
+$('network-open').onclick = openNetwork;
+$('network-eye').onclick = openNetwork;
+$('network-close').onclick = () => $('network-dialog').close();
+$('network-refresh').onclick = () => checkNetwork(true);
+$('network-recheck').onclick = () => checkNetwork(true);
+void checkNetwork();
+
 function pollVisible() {
   clearInterval(localPoll);
   if (!document.hidden) {

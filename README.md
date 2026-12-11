@@ -6,9 +6,15 @@
 
 在 Antigravity 原来的会话中使用已授权 Gemini 账号，通过面板手动切换推理通道。
 
-当前版本为 `v1.4.1`，包含持久会话映射、增量续接和两层请求诊断。已在 macOS 的 Antigravity 2.39.0 上验证接管，并在 Windows 11 的 Antigravity 2.39.0 上验证 Sidecar 启动。Windows 对话和只读工具调用仍待实测。插件使用本地 Sidecar 接口，宿主更新后需要重新验证兼容性。
+当前版本为 `v1.4.2`，包含持久会话映射、增量续接和两层请求诊断。已在 macOS 的 Antigravity 2.39.0 上验证接管，并在 Windows 11 的 Antigravity 2.39.0 上验证 Sidecar 启动。Windows 对话和只读工具调用仍待实测。插件使用本地 Sidecar 接口，宿主更新后需要重新验证兼容性。
 
 版本变化见 [更新记录](CHANGELOG.md)，实测范围见 [验证记录](docs/VALIDATION.md)。这是独立开发的兼容插件，与 Google 无隶属关系。
+
+## 网络连通性
+
+顶部单行横条显示当前公网 IP、归属地和 Google 授权刷新端点的 HTTPS 响应耗时。点击横条或眼睛可查看四个端点，点击刷新可重新检测。低于 300 ms 为绿色，达到 300 ms 为黄色，达到 1,000 ms 为红色，超时或不可达为灰色。
+
+面板从本机 Sidecar 向三个 Google 端点和 GitHub API 发送无账号凭据的 HEAD 请求，并通过 Cloudflare 查询出口 IP 与国家或地区。检测结果仅在内存中短暂缓存，不调用模型。
 
 ## 工作方式
 

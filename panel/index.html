@@ -16,7 +16,7 @@
         <img class="mark" src="/logo.svg" alt="" width="26" height="26" aria-hidden="true">
         <div class="brand-title">
           <h1>Gemini Bridge for Antigravity</h1>
-          <span class="badge">v1.4.1</span>
+          <span class="badge">v1.4.2</span>
           <button id="check-updates" class="subtle" type="button">检查更新</button>
           <a id="download-update" hidden target="_blank" rel="noopener noreferrer">下载更新</a>
         </div>
@@ -70,6 +70,17 @@
       <span id="notice-text" class="notice-text"></span>
       <button id="notice-close" class="icon-btn" type="button" aria-label="关闭提示">×</button>
     </div>
+
+    <section class="network-strip" id="network-strip" data-tone="unknown" aria-label="网络连通性">
+      <button type="button" class="network-main" id="network-open" aria-haspopup="dialog">
+        <span class="network-line"><i class="network-dot" aria-hidden="true"></i><strong>网络连通性</strong><span id="network-status" class="network-value" aria-live="polite">检测中…</span></span>
+        <span id="network-identity" class="network-identity">正在获取公网 IP…</span>
+      </button>
+      <div class="network-tools">
+        <button type="button" id="network-refresh" aria-label="刷新 IP 和网络状态" title="刷新 IP 和网络状态"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6 7a7 7 0 0 1 12-1l2 3M4 15l2 3a7 7 0 0 0 12-1"/></svg></button>
+        <button type="button" id="network-eye" aria-label="查看网络连通性详情" title="查看网络详情" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg></button>
+      </div>
+    </section>
 
     <div class="tabs" role="tablist" aria-label="功能分区">
       <button id="tab-session" class="tab active" role="tab" aria-selected="true" aria-controls="panel-session" tabindex="0" type="button">接管配置</button>
@@ -251,6 +262,18 @@
       <button id="cancel-initialize-context" type="button" autofocus>取消</button>
       <button id="confirm-initialize-context" class="danger" type="button">确认初始化</button>
     </div>
+  </dialog>
+  <dialog id="network-dialog" aria-labelledby="network-title">
+    <header class="network-dialog-head">
+      <h2 id="network-title">网络连通性</h2>
+      <button type="button" id="network-close" aria-label="关闭网络详情">×</button>
+    </header>
+    <dl class="network-location">
+      <div class="network-address"><dt>当前公网 IP</dt><dd id="network-ip">—</dd></div>
+      <div class="network-place"><dt>归属地</dt><dd id="network-region">—</dd></div>
+    </dl>
+    <table class="network-table"><thead><tr><th scope="col">检测端点</th><th scope="col">状态</th><th scope="col">延迟</th></tr></thead><tbody id="network-rows"></tbody></table>
+    <footer class="network-footer"><span id="network-caption" role="status">正在检测…</span><button id="network-recheck" type="button">重新检测</button></footer>
   </dialog>
 </body>
 </html>

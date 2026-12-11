@@ -1393,3 +1393,65 @@ dialog::backdrop {
     animation: none !important;
   }
 }
+
+.network-strip, .network-table tr { --net-color: var(--soft); }
+[data-tone="good"] { --net-color: var(--ok) !important; }
+[data-tone="slow"] { --net-color: var(--warn) !important; }
+[data-tone="high"] { --net-color: var(--danger) !important; }
+.network-strip { display:flex; align-items:center; gap:6px; padding:5px 8px 5px 11px; margin:9px 0; border:1px solid color-mix(in srgb,var(--net-color) 36%,var(--line)); border-radius:var(--radius-card); background:color-mix(in srgb,var(--net-color) 7%,var(--surface)); }
+.network-main { flex:1; min-width:0; text-align:left; color:var(--text); padding:4px 0; background:none; border:0; }
+.network-line,.network-tools,.network-dialog-head { display:flex; align-items:center; gap:7px; }
+.network-line { flex-wrap:wrap; }
+.network-value { color:var(--net-color); font-size:11px; font-variant-numeric:tabular-nums; }
+.network-dot { width:7px; height:7px; border-radius:50%; background:var(--net-color); flex:none; }
+.network-strip[data-tone="good"] .network-dot,.network-strip[data-tone="slow"] .network-dot,.network-strip[data-tone="high"] .network-dot { animation:network-pulse 2.4s ease-out infinite; }
+@keyframes network-pulse { from {box-shadow:0 0 0 0 color-mix(in srgb,var(--net-color) 34%,transparent)} 75%,to {box-shadow:0 0 0 5px transparent} }
+.network-identity { display:block; font-size:11px; color:var(--soft); overflow:hidden; white-space:nowrap; text-overflow:ellipsis; margin-left:14px; }
+.network-tools { gap:3px; }
+.network-tools button { display:grid; place-items:center; width:27px; height:27px; padding:4px; color:var(--soft); background:transparent; border:0; }
+.network-tools svg { width:15px; height:15px; fill:none; stroke:currentColor; stroke-width:1.65; stroke-linecap:round; stroke-linejoin:round; }
+#network-refresh[aria-busy="true"] svg { animation:network-spin 1s linear infinite; }
+@keyframes network-spin {to{transform:rotate(360deg)}}
+@media(prefers-reduced-motion:reduce){.network-strip .network-dot,#network-refresh[aria-busy="true"] svg{animation:none!important}}
+/* Single-line network strip; long IPs are available in full in the dialog. */
+.network-strip { padding: 5px 6px; gap: 3px; }
+.network-main { display: flex; align-items: center; gap: 8px; }
+.network-line { display: contents; }
+.network-line strong { font-size: 11px; white-space: nowrap; }
+.network-value { order: 3; white-space: nowrap; font-size: 10px; margin-left: auto; }
+.network-identity { margin-left: 0; flex: 1; font-size: 10px; }
+.network-tools button { width: 22px; }
+
+#network-dialog {
+  width: min(416px, calc(100vw - 24px)); padding: 0; border-radius: 16px;
+  background: var(--surface); border: 1px solid var(--line); box-shadow: 0 18px 60px #0003;
+}
+#network-dialog::backdrop { background: #10182466; backdrop-filter: blur(3px); }
+.network-dialog-head { justify-content: space-between; padding: 15px 18px 12px; }
+#network-title { font-size: 16px; letter-spacing: -.35px; }
+#network-close { width: 26px; height: 26px; padding: 0; border: 0; border-radius: 50%; background: var(--surface-inset); color: var(--soft); font-size: 18px; line-height: 1; }
+.network-location {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 14px;
+  margin: 0 16px 12px; padding: 12px 14px; border-radius: 9px;
+  background: linear-gradient(110deg, color-mix(in srgb, var(--accent) 8%, var(--surface)), var(--surface-card));
+  border: 1px solid color-mix(in srgb, var(--accent) 13%, var(--hairline));
+}
+.network-location dt, .network-table th, .network-footer { color: var(--soft); font-size: 10.5px; font-weight: 500; }
+.network-location dd { margin: 3px 0 0; overflow-wrap: anywhere; }
+.network-address dd { font: 600 17px/1.28 ui-monospace, monospace; letter-spacing: -.6px; }
+.network-place { text-align: right; max-width: 88px; }
+.network-place dd { font-size: 12px; font-weight: 600; }
+.network-table { width: calc(100% - 36px); margin: 0 18px 4px; border-collapse: collapse; table-layout: fixed; }
+.network-table th { text-align: left; padding: 2px 0 7px; }
+.network-table td { padding: 9px 0; border-top: 1px solid var(--hairline); }
+.network-table td:first-child { padding-right: 7px; }
+.network-table strong, .network-table small { display: block; }
+.network-table strong { font-size: 12px; font-weight: 600; }
+.network-table small { color: var(--soft); font-size: 10px; line-height: 1.35; margin-top: 2px; overflow-wrap: anywhere; }
+.network-table th:nth-child(2) { width: 62px; }
+.network-table th:last-child, .network-table td:last-child { width: 55px; text-align: right; }
+.network-table td:last-child { font: 500 11px/1.4 ui-monospace, monospace; white-space: nowrap; }
+.network-badge { display: inline-flex; align-items: center; gap: 4px; border-radius: 5px; padding: 2px 5px; font-size: 10px; white-space: nowrap; color: var(--text); background: color-mix(in srgb, var(--net-color) 13%, transparent); }
+.network-badge::before { content: ''; width: 5px; height: 5px; border-radius: 50%; background: var(--net-color); }
+.network-footer { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 18px; border-top: 1px solid var(--hairline); background: var(--surface-card); }
+#network-recheck { color: var(--accent-fg); border: 0; background: transparent; padding: 4px 0 4px 6px; font-size: 11px; }

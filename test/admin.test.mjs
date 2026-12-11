@@ -99,3 +99,9 @@ test('mapping sync and catch-up use authenticated exact POST routes and queue on
     assert.deepEqual(f.calls.at(-1), { method, body });
   }
 });
+
+test('network check requires the panel token', async t => {
+  const f = await fixture(t);
+  assert.equal((await f.post('/api/network/check', {}, { 'x-sidecar-token': '' })).status, 401);
+  assert.equal((await fetch(f.admin.url + '/api/network/check')).status, 405);
+});
