@@ -1,5 +1,12 @@
 # 更新记录
 
+## v1.3.3-rc.1
+
+- 合并 Windows 启动修复。宿主地址查询在 Windows 使用系统自带 PowerShell。
+- 兼容 Gemini 回复中 JSON 代码块外层的 CRLF，保留严格的 JSON、工具参数和模型校验。
+- 首次格式错误和后续 409 提供安全的 `toolProtocolReason`，便于报告解析故障。
+- 在 Windows、macOS 和 Linux 上验证运行时及打包。Windows 桌面端接管仍待实机确认。
+
 ## v1.3.2 — 2026-12-11
 
 - 首次建立可续接的会话映射时，先确认上下文回执并保存同步进度，再执行任务。
