@@ -1,5 +1,19 @@
 # Third-party runtime notices
 
+## Gemini icon
+
+- File: `assets/gemini.svg`, Google Gemini 2025 icon.
+- Author identified by the source: Google LLC.
+- Source: https://commons.wikimedia.org/wiki/File:Google_Gemini_icon_2025.svg
+- Original SVG: https://upload.wikimedia.org/wikipedia/commons/1/1d/Google_Gemini_icon_2025.svg
+- The source marks the simple logo as public domain (`PD-textlogo`) and notes
+  trademark restrictions. The icon is not covered by this project's Apache-2.0
+  license. Gemini and Google marks belong to their respective owners.
+- Used as supplied, without embedded scripts or external resource references.
+  This independent project is not affiliated with or endorsed by Google.
+
+## Runtime source copies
+
 The `vendor/` directory contains only the runtime import closure used by this
 plugin. `scripts/vendor.mjs` reproduces it offline from existing source checkouts,
 reading the exact revisions with `git show`; no credentials or application state

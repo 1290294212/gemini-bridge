@@ -2,16 +2,16 @@
   "command": "node",
   "args": ["../../src/main.mjs"],
   "restart_policy": "never",
-  "display_name": "Gemini Bridge",
-  "description": "本机账号管理、显式会话绑定及可恢复的 Gemini 路由。",
+  "display_name": "Gemini Bridge for Antigravity",
+  "description": "本机账号管理、额度展示及可恢复的 Gemini 全局接管。",
   "has_web_ui": true,
   "ui_config": {
-    "display_name": "Gemini Bridge",
+    "display_name": "Gemini Bridge for Antigravity",
     "views": [
       {
         "path": "/",
         "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
-        "title": "Gemini Bridge"
+        "title": "Gemini Bridge for Antigravity"
       }
     ]
   }

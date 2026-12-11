@@ -29,7 +29,7 @@ function allowedOrigin(origin, ownOrigin) {
   if (origin === undefined || origin === 'null' || origin === ownOrigin) return true;
   try {
     const url = new URL(origin);
-    const hostnames = ['gemini-bridge', 'gemini-bridge--bridge-' + new URL(ownOrigin).port];
+    const hostnames = ['gemini-bridge-for-antigravity', 'gemini-bridge-for-antigravity--bridge-' + new URL(ownOrigin).port];
     return url.protocol === 'plugin:' && hostnames.includes(url.hostname)
       && !url.username && !url.password && !url.port && !url.search && !url.hash
       && (url.pathname === '' || url.pathname === '/');
@@ -95,6 +95,9 @@ export async function createAdmin({
       if (url.pathname === '/preload.js') {
         file = preloadPath;
         contentType = 'application/javascript; charset=utf-8';
+      } else if (url.pathname === '/logo.svg') {
+        file = fileURLToPath(new URL('../assets/gemini.svg', import.meta.url));
+        contentType = 'image/svg+xml; charset=utf-8';
       } else if (asset) {
         file = path.join(staticDir, asset[0]);
         contentType = asset[1];

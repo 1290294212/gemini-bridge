@@ -50,8 +50,8 @@ export function publicError(error) {
     HOST_BUSY: '宿主回合仍在执行，请等待完成或取消。',
     HOST_STATUS_UNKNOWN: '无法确认宿主空闲，请稍后重试。',
     BINDING_REQUIRED: '请先为当前会话选择账号和模型。',
-    BACKEND_RETRY_REQUIRED: '上次请求失败，自动重试已暂停。请在 Gemini Bridge 面板点击“允许重试”，再回到对话框继续。',
-    NATIVE_TURN_TIMEOUT: 'Gemini 请求超时，未收到完整回复。请在 Gemini Bridge 面板检查状态。',
+    BACKEND_RETRY_REQUIRED: '上次请求失败，自动重试已暂停。请在 Gemini Bridge for Antigravity 面板点击“允许重试”，再回到对话框继续。',
+    NATIVE_TURN_TIMEOUT: 'Gemini 请求超时，未收到完整回复。请在 Gemini Bridge for Antigravity 面板检查状态。',
     UNAUTHORIZED: '管理请求未通过认证。',
   };
   const causeCode = code === 'BACKEND_RETRY_REQUIRED' && PUBLIC_CODES.has(error?.causeCode)

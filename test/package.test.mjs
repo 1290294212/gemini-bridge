@@ -10,14 +10,15 @@ test('independent archives contain runtime closure and licenses, without develop
   const temporary = await fs.mkdtemp(path.join(os.tmpdir(), 'gemini-package-'));
   try {
     const root = path.join(temporary, 'source'), outputDir = path.join(temporary, 'output');
-    for (const directory of ['src', 'panel', 'sidecars/bridge', 'vendor/upstream', 'test', 'scripts']) {
+    for (const directory of ['src', 'panel', 'assets', 'sidecars/bridge', 'vendor/upstream', 'test', 'scripts']) {
       await fs.mkdir(path.join(root, directory), { recursive: true });
     }
     const files = {
-      'plugin.json': '{"name":"gemini-bridge","version":"0.1.0-beta.1"}',
+      'plugin.json': '{"name":"gemini-bridge-for-antigravity","displayName":"Gemini Bridge for Antigravity","version":"1.0.2","logo":"assets/gemini.svg"}',
       'src/main.mjs': 'export const ready = true;\n',
       'sidecars/bridge/sidecar.json': '{"command":"node","args":["../../src/main.mjs"]}',
-      'panel/index.html': '<!doctype html><title>Gemini Bridge</title>',
+      'panel/index.html': '<!doctype html><title>Gemini Bridge for Antigravity</title>',
+      'assets/gemini.svg': '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M8 0 16 8 8 16 0 8Z"/></svg>',
       'vendor/upstream/LICENSE': 'MIT\n', 'LICENSE': 'Apache-2.0\n',
       'THIRD_PARTY_NOTICES.md': 'Pinned upstream notices\n',
       'README.md': 'Install from a directory.\n',
@@ -28,17 +29,21 @@ test('independent archives contain runtime closure and licenses, without develop
     await fs.mkdir(path.join(root, 'private'));
     await fs.writeFile(path.join(root, 'private/oauth-tokens.json'), '{"access_token":"DO_NOT_PACKAGE_ME"}');
     const result = await packagePlugin({ root, outputDir });
-    assert.equal(result.version, '0.1.0-beta.1');
+    assert.equal(result.version, '1.0.2');
+    assert.equal(path.basename(result.runtime), 'gemini-bridge-for-antigravity-1.0.2.zip');
     const names = execFileSync('unzip', ['-Z1', result.runtime], { encoding: 'utf8' }).trim().split('\n');
-    assert.ok(names.includes('gemini-bridge/src/main.mjs'));
-    assert.ok(names.includes('gemini-bridge/vendor/upstream/LICENSE'));
-    assert.ok(names.includes('gemini-bridge/LICENSE'));
-    assert.ok(names.includes('gemini-bridge/THIRD_PARTY_NOTICES.md'));
+    const prefix = 'gemini-bridge-for-antigravity/';
+    assert.ok(names.includes(prefix + 'src/main.mjs'));
+    assert.ok(names.includes(prefix + 'assets/gemini.svg'));
+    assert.ok(names.includes(prefix + 'vendor/upstream/LICENSE'));
+    assert.ok(names.includes(prefix + 'LICENSE'));
+    assert.ok(names.includes(prefix + 'THIRD_PARTY_NOTICES.md'));
     assert.ok(!names.some(name => name.includes('/test/') || name.includes('/scripts/') || name.includes('/private/')));
     const sourceNames = execFileSync('unzip', ['-Z1', result.source], { encoding: 'utf8' }).trim().split('\n');
-    assert.ok(sourceNames.includes('gemini-bridge/test/example.test.mjs'));
+    assert.ok(sourceNames.includes(prefix + 'test/example.test.mjs'));
+    assert.ok(sourceNames.includes(prefix + 'assets/gemini.svg'));
     assert.ok(!sourceNames.some(name => /private|oauth-tokens/.test(name)));
-    assert.match(await fs.readFile(result.checksums, 'utf8'), /^[a-f0-9]{64}  gemini-bridge-/);
+    assert.match(await fs.readFile(result.checksums, 'utf8'), /^[a-f0-9]{64}  gemini-bridge-for-antigravity-/);
     await fs.writeFile(path.join(root, 'scripts/package.mjs'),
       'const ' + ['refresh', 'token'].join('_') + ' = "should-never-ship";');
     await assert.rejects(packagePlugin({ root, outputDir }), /Sensitive source content/);

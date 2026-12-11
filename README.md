@@ -1,15 +1,19 @@
+<p align="center">
+  <img src="assets/gemini.svg" width="64" height="64" alt="Gemini logo">
+</p>
+
 # Gemini Bridge for Antigravity
 
 在 Antigravity 原来的会话中使用已授权 Gemini 账号，通过面板手动切换推理通道。
 
-当前版本为 `v1.0.1`。当前验证目标为 macOS 上的官方 Antigravity 2.39.0。插件使用本地 Sidecar 接口，宿主更新后需要重新验证兼容性。
+当前版本为 `v1.0.2`。当前验证目标为 macOS 上的官方 Antigravity 2.39.0。插件使用本地 Sidecar 接口，宿主更新后需要重新验证兼容性。
 
 版本变化见 [更新记录](CHANGELOG.md)，实测范围见 [验证记录](docs/VALIDATION.md)。这是独立开发的兼容插件，与 Google 无隶属关系。
 
 ## 工作方式
 
-1. 安装插件并启用 Gemini Bridge Sidecar。
-2. 在原生会话右侧的新标签页菜单中选择 **Plugins → Gemini Bridge**。
+1. 安装插件并启用 Gemini Bridge for Antigravity Sidecar。
+2. 在原生会话右侧的新标签页菜单中选择 **Plugins → Gemini Bridge for Antigravity**。
 3. 在「账号与额度」中点击“添加账号”，通过正常 Google OAuth 授权。
 4. 在「接管配置」选择账号、模型与思考档位并点击“保存配置”，随后开启顶部总开关（或先拨开总开关再点“保存并启用接管”）。
 5. 开启后，后续所有新建与已有会话均自动由 Gemini 接管，继续使用原来的聊天框、工作区、历史和宿主工具。
@@ -21,16 +25,16 @@
 
 ## 安装
 
-从本仓库的 [Releases](https://github.com/1290294212/gemini-bridge/releases) 下载 `gemini-bridge-1.0.1.zip`；`-source.zip` 是开发源码包。下载页同时提供 SHA-256 校验和。
+从本仓库的 [Releases](https://github.com/1290294212/gemini-bridge-for-antigravity/releases) 下载 `gemini-bridge-for-antigravity-1.0.2.zip`；`-source.zip` 是开发源码包。下载页同时提供 SHA-256 校验和。
 
-解压运行时 ZIP 后，得到完整的 `gemini-bridge` 目录。安装官方 `agy` CLI 后运行：
+解压运行时 ZIP 后，得到完整的 `gemini-bridge-for-antigravity` 目录。安装官方 `agy` CLI 后运行：
 
 ```sh
-agy plugin install /path/to/gemini-bridge
-agy plugin enable gemini-bridge
+agy plugin install /path/to/gemini-bridge-for-antigravity
+agy plugin enable gemini-bridge-for-antigravity
 ```
 
-随后在 Antigravity 的插件管理界面启用 **Gemini Bridge** 的 Sidecar，并从会话的 Plugins 面板入口打开。启用 Sidecar 与开启 Gemini 模式是两个动作；模式启动时默认关闭。
+随后在 Antigravity 的插件管理界面启用 **Gemini Bridge for Antigravity** 的 Sidecar，并从会话的 Plugins 面板入口打开。启用 Sidecar 与开启 Gemini 模式是两个动作；模式启动时默认关闭。
 
 这是原生 Sidecar 插件，使用本地目录或 GitHub 插件分发方式；不能当作 VS Code 的 VSIX 安装。当前宿主的 Marketplace 插件包不分发 Sidecar。
 
@@ -39,13 +43,24 @@ agy plugin enable gemini-bridge
 也可以从源码安装：
 
 ```sh
-git clone https://github.com/1290294212/gemini-bridge.git
-cd gemini-bridge
+git clone https://github.com/1290294212/gemini-bridge-for-antigravity.git
+cd gemini-bridge-for-antigravity
 agy plugin install .
-agy plugin enable gemini-bridge
+agy plugin enable gemini-bridge-for-antigravity
 ```
 
 更新时下载新版本，先在面板关闭接管、确认回合空闲，然后停用并从新目录重新安装。插件文件和账号数据分别保存；保留宿主插件数据目录即可继续使用原有账号。
+
+### 从 v1.0.1 升级
+
+`v1.0.2` 将插件 ID、包名和数据目录统一为 `gemini-bridge-for-antigravity`。开发阶段旧版不提供自动数据迁移：先在旧面板关闭接管，确认回合空闲，停用旧插件后安装新版，再重新添加并授权账号。不要同时启用两个插件。
+
+```sh
+agy plugin disable gemini-bridge
+agy plugin uninstall gemini-bridge
+agy plugin install /path/to/gemini-bridge-for-antigravity
+agy plugin enable gemini-bridge-for-antigravity
+```
 
 ## 原任务接力
 
@@ -80,8 +95,8 @@ OAuth 仅请求基础身份与 Gemini/Assistant/客户端连接的已列明权�
 如果进程恰好在回收崩溃残留锁时再次被强制结束，可能留下 `owner-recovery.lock`。此时插件会停止启动，不会强占另一个实例的数据。需先确认 `owner.lock` 和 `owner-recovery.lock` 记录的两个进程均已结束，再清理恢复锁；不确定时保留文件并正常重启宿主后排查。
 
 ```sh
-agy plugin disable gemini-bridge
-agy plugin uninstall gemini-bridge
+agy plugin disable gemini-bridge-for-antigravity
+agy plugin uninstall gemini-bridge-for-antigravity
 ```
 
 删除账号会移除本机对应凭据，不会注销其他 Google 会话。若要远程撤销授权，请使用 Google 账号的第三方应用访问管理。

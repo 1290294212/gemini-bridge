@@ -76,12 +76,15 @@ p {
   align-items: center;
   gap: 7px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 
 .mark {
-  font-size: 20px;
-  line-height: 1;
-  color: var(--accent);
+  display: block;
+  width: 26px;
+  height: 26px;
+  flex: 0 0 26px;
+  object-fit: contain;
 }
 
 .session-pill {

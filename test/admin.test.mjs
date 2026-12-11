@@ -25,7 +25,8 @@ test('admin requires nonempty token and exact authenticated POST; no GET state o
   assert.equal((await f.post('/api/account/token')).status,404);assert.equal((await f.post('/_sidecar/send-message')).status,404);
 });
 test('official plugin origin and opaque null bootstrap work, other origins do not; local API is not CORS-readable',async t=>{
-  const f=await fixture(t);assert.equal((await f.post('/api/state',{}, {origin:'plugin://gemini-bridge'})).status,200);
+  const f=await fixture(t);assert.equal((await f.post('/api/state',{}, {origin:'plugin://gemini-bridge-for-antigravity'})).status,200);
+  assert.equal((await f.post('/api/state',{}, {origin:'plugin://gemini-bridge'})).status,403);
   assert.equal((await f.post('/api/state',{}, {origin:'null'})).status,200);
   const r=await f.post('/api/state',{}, {origin:'https://evil.example'});assert.equal(r.status,403);assert.equal(r.headers.has('access-control-allow-origin'),false);
   assert.equal((await f.post('/api/state',{}, {origin:'plugin://other'})).status,403);
@@ -43,6 +44,17 @@ test('static GET has only fixed panel assets and official preload, never account
   assert.equal((await fetch(f.admin.url+'/../src/accounts.mjs')).status,404);
   assert.equal(f.calls.length,0);
 });
+test('serves the bundled SVG logo through one fixed local route with the correct MIME type', async t => {
+  const f = await fixture(t);
+  const response = await fetch(f.admin.url + '/logo.svg');
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('content-type'), 'image/svg+xml; charset=utf-8');
+  assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+  const expected = await fs.readFile(new URL('../assets/gemini.svg', import.meta.url), 'utf8');
+  assert.equal(await response.text(), expected);
+  assert.equal((await fetch(f.admin.url + '/assets/other.svg')).status, 404);
+  assert.equal((await fetch(f.admin.url + '/logo.svg', { method: 'POST' })).status, 405);
+});
 test('only documented POST calls reach host and readonly official metadata bootstrap exposes no agent methods',async t=>{
   const f=await fixture(t);
   const pairs=[['/api/mode','mode'],['/api/select','select'],['/api/default','setDefault'],['/api/retry','retry'],['/api/cancel','cancel'],['/api/account/login','startLogin'],['/api/account/login-status','loginStatus'],['/api/account/callback','completeLogin'],['/api/account/cancel-login','cancelLogin'],['/api/account/rename','rename'],['/api/account/remove','remove'],['/api/account/quota','quota']];
@@ -52,8 +64,8 @@ test('only documented POST calls reach host and readonly official metadata boots
 });
 test('installed Sidecar plugin origin is exact for this plugin, sidecar and listening port',async t=>{
   const f=await fixture(t),port=new URL(f.admin.url).port;
-  assert.equal((await f.post('/api/state',{}, {origin:`plugin://gemini-bridge--bridge-${port}`})).status,200);
-  assert.equal((await f.post('/api/state',{}, {origin:`plugin://gemini-bridge--other-${port}`})).status,403);
+  assert.equal((await f.post('/api/state',{}, {origin:`plugin://gemini-bridge-for-antigravity--bridge-${port}`})).status,200);
+  assert.equal((await f.post('/api/state',{}, {origin:`plugin://gemini-bridge-for-antigravity--other-${port}`})).status,403);
 });
 test('serves a classic script bundle for native plugin protocol compatibility', async t => {
   const f = await fixture(t);

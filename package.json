@@ -1,16 +1,16 @@
 {
-  "name": "gemini-bridge-antigravity",
-  "version": "1.0.1",
+  "name": "gemini-bridge-for-antigravity",
+  "version": "1.0.2",
   "private": true,
   "type": "module",
   "description": "Gemini consumer account bridge for native Antigravity conversations.",
   "repository": {
     "type": "git",
-    "url": "https://github.com/1290294212/gemini-bridge.git"
+    "url": "https://github.com/1290294212/gemini-bridge-for-antigravity.git"
   },
-  "homepage": "https://github.com/1290294212/gemini-bridge#readme",
+  "homepage": "https://github.com/1290294212/gemini-bridge-for-antigravity#readme",
   "bugs": {
-    "url": "https://github.com/1290294212/gemini-bridge/issues"
+    "url": "https://github.com/1290294212/gemini-bridge-for-antigravity/issues"
   },
   "license": "Apache-2.0",
   "engines": {"node": ">=22"},

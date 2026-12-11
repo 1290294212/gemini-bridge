@@ -13,7 +13,7 @@ export async function startRuntime({ env = process.env, dependencies = {} } = {}
   if (!Number.isInteger(port) || port < 1 || port > 65535
     || !env.ANTIGRAVITY_EXECUTABLE_DATA_DIR) throw fault('ADMIN_CONFIG_INVALID', 503);
   const host = await (dependencies.createHost ?? createHost)({
-    dataDir: path.join(env.ANTIGRAVITY_EXECUTABLE_DATA_DIR, 'gemini-bridge'),
+    dataDir: path.join(env.ANTIGRAVITY_EXECUTABLE_DATA_DIR, 'gemini-bridge-for-antigravity'),
     accounts: dependencies.createAccounts ?? createAccounts,
     gemini: dependencies.createGemini ?? createGemini,
     ...dependencies.hostOptions,
@@ -47,8 +47,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     ending = true;
     try {
       const result = await runtime?.close();
-      if (result?.restoreStatus === 'failed') process.stderr.write('Gemini Bridge: HOST_RESTORE_FAILED\n');
-    } catch { process.stderr.write('Gemini Bridge: HOST_SHUTDOWN_FAILED\n'); }
+      if (result?.restoreStatus === 'failed') process.stderr.write('Gemini Bridge for Antigravity: HOST_RESTORE_FAILED\n');
+    } catch { process.stderr.write('Gemini Bridge for Antigravity: HOST_SHUTDOWN_FAILED\n'); }
     process.exitCode = 0;
   };
   try {
@@ -57,7 +57,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     process.once('SIGTERM', stop);
     process.once('SIGHUP', stop);
   } catch (error) {
-    process.stderr.write('Gemini Bridge: ' + publicError(error).body.error.code + '\n');
+    process.stderr.write('Gemini Bridge for Antigravity: ' + publicError(error).body.error.code + '\n');
     process.exitCode = 1;
   }
 }

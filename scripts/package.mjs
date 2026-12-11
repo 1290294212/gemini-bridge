@@ -7,7 +7,8 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const defaultRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const runtimeRoots = ['plugin.json', 'sidecars', 'src', 'vendor', 'panel', 'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md'];
+const distributionName = 'gemini-bridge-for-antigravity';
+const runtimeRoots = ['plugin.json', 'sidecars', 'src', 'vendor', 'panel', 'assets', 'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md'];
 const sourceExtras = ['test', 'scripts/package.mjs', 'scripts/vendor.mjs', 'scripts/install.mjs', 'package.json',
   '.gitignore', '.gitattributes', 'CHANGELOG.md', 'docs/VALIDATION.md'];
 const sensitive = /(?:\b(?:ya29\.[A-Za-z0-9_-]{20,}|1\/\/[0-9A-Za-z_-]{30,})|\b(?:access_token|refresh_token|accessToken|refreshToken)\s*[:=]\s*['"][A-Za-z0-9_-]{8,}['"]|\/Users\/[^/\s"']+\/(?:Documents\/Codex|\.gemini\/)|\/var\/folders\/)/;
@@ -31,7 +32,7 @@ async function filesUnder(root, name, { optional = false } = {}) {
 export async function packagePlugin({ root = defaultRoot, outputDir } = {}) {
   if (!outputDir) throw new Error('Explicit outputDir required');
   const manifest = JSON.parse(await fs.readFile(path.join(root, 'plugin.json'), 'utf8'));
-  if (manifest.name !== 'gemini-bridge' || !/^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/.test(manifest.version)) {
+  if (manifest.name !== distributionName || !/^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/.test(manifest.version)) {
     throw new Error('Unexpected plugin identity/version');
   }
   const runtimeFiles = (await Promise.all(runtimeRoots.map(name => filesUnder(root, name)))).flat().sort();
@@ -49,11 +50,11 @@ export async function packagePlugin({ root = defaultRoot, outputDir } = {}) {
     }
   }
   await fs.mkdir(outputDir, { recursive: true });
-  const staging = await fs.mkdtemp(path.join(os.tmpdir(), 'gemini-bridge-package-'));
-  const runtime = path.resolve(outputDir, `gemini-bridge-${manifest.version}.zip`);
-  const source = path.resolve(outputDir, `gemini-bridge-${manifest.version}-source.zip`);
+  const staging = await fs.mkdtemp(path.join(os.tmpdir(), distributionName + '-package-'));
+  const runtime = path.resolve(outputDir, `${distributionName}-${manifest.version}.zip`);
+  const source = path.resolve(outputDir, `${distributionName}-${manifest.version}-source.zip`);
   try {
-    const target = path.join(staging, 'gemini-bridge');
+    const target = path.join(staging, distributionName);
     for (const file of sourceFiles) {
       const destination = path.join(target, file);
       await fs.mkdir(path.dirname(destination), { recursive: true });
@@ -64,11 +65,11 @@ export async function packagePlugin({ root = defaultRoot, outputDir } = {}) {
     for (const [archive, files] of [[runtime, runtimeFiles], [source, sourceFiles]]) {
       await fs.rm(archive, { force: true });
       execFileSync('zip', ['-q', '-X', archive, '-@'], {
-        cwd: staging, input: files.map(file => 'gemini-bridge/' + file).join('\n') + '\n',
+        cwd: staging, input: files.map(file => distributionName + '/' + file).join('\n') + '\n',
         stdio: ['pipe', 'pipe', 'pipe'],
       });
     }
-    const checksums = path.resolve(outputDir, `gemini-bridge-${manifest.version}-SHA256SUMS.txt`);
+    const checksums = path.resolve(outputDir, `${distributionName}-${manifest.version}-SHA256SUMS.txt`);
     const hashes = await Promise.all([runtime, source].map(async filename =>
       crypto.createHash('sha256').update(await fs.readFile(filename)).digest('hex') + '  ' + path.basename(filename)));
     await fs.writeFile(checksums, hashes.join('\n') + '\n');
