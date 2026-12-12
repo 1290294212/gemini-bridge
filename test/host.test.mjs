@@ -1042,7 +1042,7 @@ test('manual context check is scoped to the saved mapping and logged without adv
   await assert.rejects(f.host.checkContext({ ...input, geminiConversationId: 'different' }), { code: 'MAPPING_CHANGED' });
   assert.equal(queries.length, 0);
   const state = await f.host.checkContext(input);
-  assert.deepEqual(queries, [{ accountId: A, conversationId: C1, model, thinking: 2 }]);
+  assert.deepEqual(queries, [{ accountId: A, conversationId: C1, model, thinking: 2, connectionMode: 'standard' }]);
   assert.equal(state.mapping.syncVersion, 2);
   assert.equal(state.requestLog[0].mode, 'context_check');
   assert.equal(state.requestLog[0].sentPromptBytes, 152);
@@ -1769,4 +1769,45 @@ test('model reads do not retry 429 or share model lists between requests',async 
   assert.equal(response.status,429);
   assert.equal(calls,2);
   assert.equal((await f.host.state()).host.modelIssue.reason,'HTTP 429');
+});
+
+test('global transport preference survives restart, rejects unknown modes and never resets progress',async t=>{
+  const m=mappingFixture(), retired=[];
+  const f=await fixture(t,{gemini:{...m.gemini,clearConnections:q=>retired.push(q)}});
+  const config={accountId:A,conversationId:C1,model,thinking:2};
+  const first=await f.host.select(config);m.seed();
+  assert.equal(first.connectionMode,'standard');
+  await assert.rejects(f.host.select({...config,connectionMode:'ws'}),{code:'INVALID_SELECTION'});
+  const after=await f.host.select({...config,connectionMode:'reuse'});
+  assert.equal(after.connectionMode,'reuse');
+  assert.equal(after.mapping.geminiConversationId,'remote-one');
+  assert.equal(after.mapping.syncVersion,1);
+  assert.equal(retired.length,1);
+  f.statuses.set(C2,2);
+  await assert.rejects(f.host.select({...config,connectionMode:'standard'}),{code:'HOST_BUSY'});
+  f.statuses.set(C2,1);
+  await f.host.mode({enabled:true});
+  await f.post(f.envelope(C2));assert.equal(f.calls[0][2].connectionMode,'reuse');
+  await f.host.mode({enabled:false});
+  assert.equal(retired.length,2);
+  await f.host.close();
+  const second=await createHost({dataDir:f.dataDir,accounts:f.accounts,gemini:m.gemini,rpc:f.rpc,nativeUrl,models:[{id:model}]});
+  try{
+    assert.equal((await second.state()).connectionMode,'reuse');
+    assert.equal((await second.select(config)).connectionMode,'reuse');
+    assert.equal((await second.state({conversationId:C1})).mapping.syncVersion,1);
+  }finally{await second.close();}
+});
+
+test('connection mode persistence failure restores the last mode and leaves existing connections alone',async t=>{
+  const retired=[];
+  const f=await fixture(t,{gemini:{clearConnections:q=>retired.push(q)}});
+  await f.select();
+  const file=path.join(f.dataDir,'host-state.json');
+  await fs.rename(file,file+'.old');await fs.mkdir(file);
+  try {
+    await assert.rejects(f.host.select({accountId:A,model,thinking:2,connectionMode:'reuse'}),{code:'HOST_STORAGE_FAILED'});
+    assert.equal((await f.host.state()).connectionMode,'standard');
+    assert.equal(retired.length,0);
+  } finally {await fs.rmdir(file);await fs.rename(file+'.old',file);}
 });

@@ -42,6 +42,7 @@ const identifier = value => typeof value === 'string' && value.length > 0 && val
   && !/[\u0000-\u001f\u007f]/.test(value);
 const oneOf = values => value => values.includes(value);
 const metricValidators = {
+  connection: oneOf(['standard','new','reused']),
   mode: oneOf(['full', 'continued', 'resynced', 'context_check']),
   reason: oneOf(['first_request', 'matched_history', 'account_catch_up', 'manual_sync', 'no_host_session', 'receipt_check', 'connection_check']),
   contextSyncPromptBytes: value => bounded(value, MAX_BYTES),

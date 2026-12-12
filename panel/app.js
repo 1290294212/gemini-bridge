@@ -3,7 +3,7 @@ import { quotaView, countdown, humanError, tierLabel, loginExpiryText } from './
 const $ = id => document.getElementById(id);
 const conversationId = window.sidecar?.conversationId || null;
 let state, working = false, editingSelection = false, initialized = false, bindingRevision = '';
-let pendingEnable = false;
+let pendingEnable = false, modeEdited = false;
 let lastAccountsKey = '', login = null, editAccountId = '', removeAccountId = '';
 let localPoll, loginPoll, copyTimer;
 let loginEpoch = 0;
@@ -269,6 +269,7 @@ function renderRequestLog() {
 
     const groups = [
       ['传输与响应', [
+        ['最后一次连接', lookup({standard:'标准连接',new:'连接池 · 新建',reused:'连接池 · 已复用'}, record.connection)],
         ['宿主入站', ...byteMeasure(record.hostBytes)], ['全量文本对照', ...byteMeasure(record.fullPromptBytes)],
         ['实际出站载荷', ...byteMeasure(record.actualWireBytes)], ['首个响应头', duration(record.firstResponseMs)],
         ['响应文本', ...byteMeasure(record.responseBytes)], ['模型完成', completed(record.modelCompleted)],
@@ -378,7 +379,8 @@ function isSelectionDirty() {
   }
   return current.accountId !== saved.accountId
     || current.model !== saved.model
-    || current.thinking !== saved.thinking;
+    || current.thinking !== saved.thinking
+    || current.connectionMode !== (state.connectionMode || 'standard');
 }
 
 function renderSelectionMeta() {
@@ -425,7 +427,7 @@ function updateOptions() {
   if (!$('model').options.length) {
     for (const model of state.models) option($('model'), model.id, model.name);
   }
-  const revision = JSON.stringify(saved);
+  const revision = JSON.stringify([saved, state.connectionMode]);
   if (!initialized || (!editingSelection && revision !== bindingRevision)) {
     if (saved && accountById(saved.accountId)) {
       $('execution-account').value = saved.accountId;
@@ -436,6 +438,7 @@ function updateOptions() {
     }
     initialized = true;
   }
+  if (!modeEdited) $('connection-mode').value = state.connectionMode || 'standard';
   bindingRevision = revision;
   renderSelectionMeta();
 }
@@ -464,7 +467,7 @@ function renderBanners() {
       ? '首次初始化未完成。若要重新建立会话，请先取消映射。'
       : errCode ? humanError(errCode) : '上次请求已暂停，已保留同步进度。';
     const guidance = recoveryAction() === 'verify' ? ' 发送一次短查询核对原会话回执，不会重发任务。通过后请核对已完成的操作，再回原聊天继续。'
-      : recoveryAction() === 'initialize' && isSelectionDirty() ? ' 请先保存或取消账号配置修改，再确认恢复操作。'
+      : recoveryAction() === 'initialize' && isSelectionDirty() ? ' 请先保存或取消全局配置修改，再确认恢复操作。'
       : recoveryAction() === 'initialize'
       ? ' 无法确认上次执行结果。请先核对已完成的操作。初始化后下次发送将全量同步，消耗较多额度。'
       : '';
@@ -528,6 +531,10 @@ function renderButtons() {
   $('reset-mapping').disabled = !canResetMapping();
   $('sync-context').disabled = !canResetMapping() || !canQueueSync(mapping) || mapping?.initializePending === true;
   $('edit-selection').disabled = working || !canSwitch;
+  $('connection-mode').disabled = working || !canSwitch;
+  $('connection-hint').textContent = $('connection-mode').value === 'reuse'
+    ? '按账号和会话独立复用。最多保留 8 条空闲连接，90 秒后释放。切换模式保留同步进度。'
+    : '每次请求新建连接。切换模式保留同步进度。';
   renderEditor();
 }
 
@@ -601,15 +608,19 @@ function renderState() {
   $('host-dot').className = 'dot ' + (({ idle: 'ready', busy: 'busy' })[state.host.status] || '');
   $('session-id').textContent = conversationId ? conversationId.slice(0, 8) : '全局面板';
 
-  const bindingSummary = saved
-    ? `${name(accountById(saved.accountId))} · ${modelName(saved.model)} · ${saved.thinking === 2 ? '深入' : '标准'}`
-    : '尚未配置';
-  $('header-binding-pill').textContent = bindingSummary;
+  const account = saved && accountById(saved.accountId);
+  const modelSummary = saved && `${modelName(saved.model)} · ${saved.thinking === 2 ? '深入' : '标准'}`;
+  $('header-binding-pill').textContent = saved ? `${name(account)} · ${modelSummary}` : '尚未配置';
+  $('current-binding').hidden = !saved;
+  $('binding-empty').hidden = !!saved;
+  if (saved) {
+    $('binding-email').textContent = account?.email || name(account);
+    renderTier($('binding-tier'), account);
+    $('binding-model').textContent = modelSummary;
+    $('binding-connection').textContent = state.connectionMode === 'reuse' ? 'HTTP/2 连接池' : '标准连接';
+  }
   $('binding-status').textContent = saved ? (state.enabled ? '已配置' : '已保存') : '尚未配置';
   $('binding-status').className = 'badge ' + (saved ? (state.enabled ? 'badge-ok' : 'badge-accent') : '');
-  $('current-binding').textContent = saved
-    ? `当前配置：${bindingSummary}`
-    : '选择要用于接管对话的 Gemini 账号、模型与思考档位。';
 
   $('accounts-count').textContent = String(state.accounts.length);
   $('accounts-alert-dot').hidden = !state.accounts.some(account => account.status !== 'ready');
@@ -703,6 +714,13 @@ function quotaColor(remaining) {
   return `hsl(${hue.toFixed(2)} 70% 51%)`;
 }
 
+function renderTier(element, account) {
+  const tier = tierLabel(account?.subscription?.tier);
+  const tone = tier === 'Pro' ? 'pro' : tier === 'Ultra' ? 'ultra' : 'free';
+  element.className = `badge badge-tier badge-tier-${tone}`;
+  element.textContent = tier;
+}
+
 function renderAccountQuota(account, previous, current) {
   const quota = account.quota;
   const box = document.createElement('div');
@@ -720,9 +738,9 @@ function renderAccountQuota(account, previous, current) {
     freshnessEl.className = 'freshness neutral';
     freshnessEl.textContent = '尚未采集';
   }
-  const tier = tierLabel(account.subscription?.tier);
-  const tierTone = tier === 'Pro' ? 'pro' : tier === 'Ultra' ? 'ultra' : 'free';
-  meta.append(badge(tier, `badge-tier badge-tier-${tierTone}`), freshnessEl);
+  const tierBadge = document.createElement('span');
+  renderTier(tierBadge, account);
+  meta.append(tierBadge, freshnessEl);
   box.append(meta);
 
   const rows = quota?.usageRows || [];
@@ -960,7 +978,8 @@ async function load() {
 }
 
 function selected() {
-  return { accountId: $('execution-account').value, model: $('model').value, thinking: Number($('thinking').value) };
+  return { accountId: $('execution-account').value, model: $('model').value, thinking: Number($('thinking').value),
+    connectionMode: $('connection-mode').value };
 }
 
 for (const [index, name] of tabNames.entries()) {
@@ -990,12 +1009,13 @@ $('selection-form').onsubmit = event => {
   return action(async () => {
     const saved = activeBinding();
     const config = selected();
+    if (!modeEdited) delete config.connectionMode;
     const updated = await api('/api/select', { ...(conversationId ? { conversationId } : {}), ...config });
     if (shouldEnable) {
       await api('/api/mode', { ...(conversationId ? { conversationId } : {}), enabled: true });
       pendingEnable = false;
     }
-    editingSelection = false;
+    editingSelection = false; modeEdited = false;
     selectionExpanded = false;
     lastAccountsKey = '';
     if (conversationId && saved && saved.accountId !== config.accountId) {
@@ -1014,12 +1034,17 @@ $('edit-selection').onclick = () => {
   selectionExpanded = true; renderEditor();
 };
 $('cancel-selection').onclick = () => {
-  selectionExpanded = false; editingSelection = false; pendingEnable = false; bindingRevision = '';
+  selectionExpanded = false; editingSelection = false; modeEdited = false; pendingEnable = false; bindingRevision = '';
   renderState();
 };
 
-for (const id of ['execution-account', 'model', 'thinking']) {
-  $(id).onchange = () => { editingSelection = true; renderSelectionMeta(); renderButtons(); };
+for (const id of ['execution-account', 'model', 'thinking', 'connection-mode']) {
+  $(id).onchange = () => {
+    editingSelection = true;
+    if (id === 'connection-mode') modeEdited = $('connection-mode').value !== (state.connectionMode || 'standard');
+    renderSelectionMeta();
+    renderButtons();
+  };
 }
 
 $('renew-route').onclick = () => {
@@ -1255,7 +1280,7 @@ $('confirm-remove').onclick = () => {
       initialQuotaRequested.delete(accountId);
       refreshingAccounts.delete(accountId);
       removeDialog.close();
-      lastAccountsKey = ''; editingSelection = false;
+      lastAccountsKey = ''; editingSelection = false; modeEdited = false;
     } finally {
       keepMappingsInput.disabled = $('confirm-remove').disabled = $('cancel-remove').disabled = false;
     }

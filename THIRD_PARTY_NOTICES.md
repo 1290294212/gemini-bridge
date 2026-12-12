@@ -113,3 +113,9 @@ when the adapter owns decoding and native actions are disabled. FINAL is
 inert text. Compact calls and legacy messages pass bounded JSON parsing,
 tool policy and argument validation. The changes are reproduced by
 scripts/vendor.mjs with scripts/runtime-overrides.json.
+
+The connection pool preview adds an optional pre-open route check in
+native-provider.mjs and a transport release callback in native-transport.mjs.
+On pooled streams the transport removes per-call listeners and returns only
+healthy connections. The standard transport keeps its existing shutdown path.
+These changes are reproduced by scripts/vendor.mjs and scripts/runtime-overrides.json.

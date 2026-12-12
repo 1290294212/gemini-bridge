@@ -115,6 +115,7 @@ async function panel(initialOverrides = {}) {
           return new Promise(resolve => { statusResolve = resolve; });
         }
         if (route === '/api/select') {
+          if (body.connectionMode) state.connectionMode=body.connectionMode;
           state.binding = { accountId: body.accountId, model: body.model, thinking: body.thinking, revision: 2 };
           state.defaultBinding = state.binding;
         }
@@ -323,7 +324,7 @@ test('configuration is the default tab and account edit expands below its summar
   await page.get('selection-form').onsubmit({ preventDefault() {} });
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(page.get('selection-form').hidden, true);
-  assert.match(page.get('current-binding').textContent, /Gemini Hydrogen/);
+  assert.match(page.get('binding-model').textContent, /Gemini Hydrogen/);
 });
 test('sync version and confirmed times stay visible while incremental synchronization is queued', async () => {
   const progress = { ...mapped(), syncVersion: 3, initializedAt: '2026-12-11T02:00:00Z',
@@ -999,4 +1000,62 @@ test('network dialog labels each endpoint and avoids claiming TUN or disclosing 
   assert.match(chat.children[0].children[0].textContent,/Gemini/);
   assert.match(models.children[0].children[2].textContent,/系统代理/);
   assert.match(chat.children[0].children[2].textContent,/系统路由/);
+});
+
+test('global connection mode follows draft, cancel and save; request inspector shows actual reuse',async()=>{
+  const page=await panel({requestLog:[{id:'log-transport',sequence:1,status:'succeeded',connection:'reused',mode:'continued'}]});
+  const mode=page.get('connection-mode');
+  assert.equal(mode.value,'standard');
+  const edit=()=>{page.get('edit-selection').onclick();mode.value='reuse';mode.onchange();};
+  edit();
+  assert.equal(page.get('apply-selection').disabled,false);
+  assert.match(page.get('connection-hint').textContent,/90 秒/);
+  page.get('cancel-selection').onclick();
+  assert.equal(mode.value,'standard');
+  edit();
+  await page.get('selection-form').onsubmit({preventDefault(){}});
+  assert.equal(page.requests.filter(r=>r.route==='/api/select').at(-1).body.connectionMode,'reuse');
+  assert.match(page.get('binding-connection').textContent,/HTTP\/2 连接池/);
+  assert.match(findAll(page.get('request-log'),()=>true).map(n=>n.textContent).join(' '),/已复用/);
+  assert.equal(page.requests.some(r=>r.route.includes('/mapping/')),false);
+});
+
+test('saving another setting never opts back into a global pool disabled in a different panel',async()=>{
+  const p=await panel({connectionMode:'reuse'});
+  p.get('edit-selection').onclick();
+  p.get('thinking').value='2';p.get('thinking').onchange();
+  p.state.connectionMode='standard';
+  await [...p.timers.values()].find(t=>t.delay===3000).callback();
+  assert.equal(p.get('connection-mode').value,'standard');
+  await p.get('selection-form').onsubmit({preventDefault(){}});
+  assert.equal(Object.hasOwn(p.requests.find(r=>r.route==='/api/select').body,'connectionMode'),false);
+});
+
+test('configuration summary shows the saved email, live tier, model and transport independently',async()=>{
+  const p=await panel({connectionMode:'reuse'});
+  const poll=()=>[...p.timers.values()].find(t=>t.delay===3000).callback();
+  assert.equal(p.get('current-binding').hidden,false);
+  assert.equal(p.get('binding-email').textContent,'fixture-a@example.invalid');
+  assert.equal(p.get('binding-tier').textContent,'Pro');
+  assert.match(p.get('binding-tier').className,/badge-tier-pro/);
+  assert.equal(p.get('binding-model').textContent,'Gemini Neon · 标准');
+  assert.equal(p.get('binding-connection').textContent,'HTTP/2 连接池');
+  p.state.accounts[0].subscription.tier='ultra_neon';
+  await poll();
+  assert.equal(p.get('binding-tier').textContent,'Ultra');
+  assert.match(p.get('binding-tier').className,/badge-tier-ultra/);
+  p.state.binding={accountId:'account-fixture-b',model:'gemini-hydrogen',thinking:2};
+  p.state.connectionMode='standard';
+  await poll();
+  assert.equal(p.get('binding-email').textContent,'fixture-b@example.invalid');
+  assert.equal(p.get('binding-tier').textContent,'Free');
+  assert.equal(p.get('binding-model').textContent,'Gemini Hydrogen · 深入');
+  assert.equal(p.get('binding-connection').textContent,'标准连接');
+  delete p.state.accounts[1].subscription;
+  await poll();
+  assert.equal(p.get('binding-tier').textContent,'套餐未知');
+  p.state.binding=null;
+  await poll();
+  assert.equal(p.get('current-binding').hidden,true);
+  assert.equal(p.get('binding-empty').hidden,false);
 });

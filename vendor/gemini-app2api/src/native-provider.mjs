@@ -609,7 +609,10 @@ export class NativeDirectProvider {
         phase = 'open';
         let markOpenHeaders = null;
         try { markOpenHeaders = context.timing?.openStart?.() ?? null; } catch {}
-        turn = openTurn(token, { messages, images: attachments, temporaryChat: true,
+        const startTurn = context.prepareOpenTurn
+          ? await bounded(context.prepareOpenTurn(controller.signal)) : openTurn;
+        if (controller.signal.aborted) await deadline;
+        turn = startTurn(token, { messages, images: attachments, temporaryChat: true,
           ...(continuationRequest ? { continuation: continuationRequest.bytes } : {}),
           modeCategory: isAutoModel ? null : modeCategory,
           thinkingLevel: isAutoModel ? null : body.thinking_level,

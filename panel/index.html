@@ -16,7 +16,7 @@
         <img class="mark" src="/logo.svg" alt="" width="26" height="26" aria-hidden="true">
         <div class="brand-title">
           <h1>Gemini Bridge for Antigravity</h1>
-          <button id="check-updates" class="badge version-tag" type="button" title="点击检测最新版本" aria-label="v2.0.1，点击检测最新版本"><span class="version-dot" aria-hidden="true"></span>v2.0.1</button>
+          <button id="check-updates" class="badge version-tag" type="button" title="点击检测最新版本" aria-label="v2.1.0，点击检测最新版本"><span class="version-dot" aria-hidden="true"></span>v2.1.0</button>
           <a id="download-update" hidden target="_blank" rel="noopener noreferrer">下载更新</a>
         </div>
       </div>
@@ -99,14 +99,22 @@
     <div id="panel-session" class="tab-panel takeover-sections" role="tabpanel" aria-labelledby="tab-session">
       <section class="card configuration-card" aria-labelledby="selection-title">
         <div class="section-heading">
-          <h2 id="selection-title">账号配置</h2>
+          <h2 id="selection-title">全局配置</h2>
           <div class="badge-group">
             <span id="dirty-badge" class="badge badge-warn" hidden>未保存</span>
             <span id="binding-status" class="badge">尚未配置</span>
             <button id="edit-selection" class="subtle" type="button" aria-expanded="false" aria-controls="selection-form">编辑配置</button>
           </div>
         </div>
-        <p id="current-binding" class="binding-summary">选择要用于接管对话的 Gemini 账号、模型与思考档位。</p>
+        <dl id="current-binding" class="binding-summary binding-fields" hidden>
+          <div class="binding-account">
+            <dt>当前账户：</dt>
+            <dd><strong id="binding-email"></strong><span id="binding-tier" class="badge badge-tier"></span></dd>
+          </div>
+          <div><dt>当前模型：</dt><dd id="binding-model"></dd></div>
+          <div><dt>连接模式：</dt><dd id="binding-connection"></dd></div>
+        </dl>
+        <p id="binding-empty" class="binding-summary">选择要用于接管对话的 Gemini 账号、模型与思考档位。</p>
         <form id="selection-form" class="selection-editor" hidden>
           <div class="config-field account-field">
             <div class="field-head">
@@ -129,6 +137,14 @@
                 <option value="2">深入</option>
               </select></div>
             </div>
+          </div>
+          <div class="config-field connection-field">
+            <label for="connection-mode">连接模式（全局）</label>
+            <div class="config-select"><select id="connection-mode" aria-describedby="connection-hint">
+              <option value="standard">标准连接</option>
+              <option value="reuse">HTTP/2 连接池</option>
+            </select></div>
+            <p id="connection-hint" class="hint"></p>
           </div>
           <div class="actions">
             <button id="apply-selection" class="primary" type="submit" disabled>保存配置</button>

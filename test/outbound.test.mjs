@@ -141,3 +141,16 @@ test('a timed-out OS resolver never implicitly sends a request directly',async()
   assert.equal(sent.length,0);
   assert.deepEqual(await net.describe([host]),['unknown']);
 });
+
+test('refresh during a pending connection lookup cannot pair stale settings with a new route key',async()=>{
+  let resolveOld, lookups=0;
+  const {net}=sample({lookup:()=>++lookups===1?new Promise(resolve=>{resolveOld=resolve;}):'direct://'});
+  const pending=net.connector(api);
+  await Promise.resolve();
+  net.refresh();
+  resolveOld(proxy);
+  const latest=await pending;
+  assert.equal(latest(api),'direct');
+  assert.equal(lookups,2);
+  assert.equal(latest.routeKey,(await net.connector(api)).routeKey);
+});

@@ -3,6 +3,8 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { networkInterfaces } from 'node:os';
 import { isIP } from 'node:net';
 import { connectHttp2, fetchWithProxy } from '../vendor/gemini-app2api/src/gateway/outbound-proxy.mjs';
 
@@ -142,6 +144,7 @@ function selected(raw, mode) {
 export function createOutbound({ env = process.env, platform = process.platform, now = Date.now,
   run = exec, lookup = desktopLookup(platform,env,run), send = fetchWithProxy, dial = connectHttp2 } = {}) {
   const cached = new Map();
+  let generation = 0;
   async function resolve(input) {
     const url = new URL(input);
     if (url.protocol !== 'https:' || local(url.hostname)) return direct;
@@ -171,7 +174,7 @@ export function createOutbound({ env = process.env, platform = process.platform,
     return {env:route.env};
   }
   return Object.freeze({
-    refresh(){cached.clear();},
+    refresh(){cached.clear(); generation++;},
     describe: urls => Promise.all(urls.map(async url=>(await resolve(url)).mode)),
     async fetch(url,init={}) {
       const settings = await options(url,init.signal);
@@ -181,12 +184,24 @@ export function createOutbound({ env = process.env, platform = process.platform,
     },
     async connector(url,signal) {
       const origin = new URL(url).origin;
-      const settings = await options(origin,signal);
-      return (target,opts={})=>{
+      let snapshot, settings;
+      do {
+        snapshot = generation;
+        settings = await options(origin,signal);
+      } while (snapshot !== generation);
+      const connect = (target,opts={})=>{
         signal?.throwIfAborted();
         if (new URL(target).origin !== origin) throw Error('OUTBOUND_ORIGIN_MISMATCH');
         return dial(target,opts,settings);
       };
+      // Standard connections never inspect local addresses. Never expose these in diagnostics.
+      return Object.defineProperty(connect, 'routeKey', { get() {
+        try {
+          const addresses = Object.entries(networkInterfaces()).flatMap(([name,items]) =>
+            items.filter(item => !item.internal).map(item => name + '/' + item.address)).sort();
+          return createHash('sha256').update(JSON.stringify([origin, snapshot, settings.env, addresses])).digest('hex');
+        } catch { return undefined; }
+      }});
     },
   });
 }

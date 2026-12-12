@@ -1,6 +1,7 @@
 import { createRequire } from 'node:module';
 import { createHash, randomBytes } from 'node:crypto';
 import { NativeDirectProvider } from '../vendor/gemini-app2api/src/native-provider.mjs';
+import { ConnectionPool } from './connection-pool.mjs';
 import { outbound } from './outbound.mjs';
 import { uploadNativeImages } from '../vendor/gemini-app2api/src/gateway/image-upload.mjs';
 import { openDirectTurn, NATIVE_ORIGIN } from '../vendor/gemini-app2api/src/gateway/native-transport.mjs';
@@ -249,23 +250,51 @@ export function createGemini({
   if (provider && typeof provider.runTurn !== 'function') throw new TypeError('provider.runTurn is required');
   // Capture a route for each actual destination before marking the request
   // started. No connection is opened here. Historical images are not uploaded.
-  async function transport(signal, hasImages = false) {
+  const pool = new ConnectionPool();
+  async function transport(signal, hasImages = false, scope, connectionMode, report) {
     if (provider) return provider;
     const [connect, uploadConnect] = await Promise.all([
       openTurn === openDirectTurn ? routes.connector(NATIVE_ORIGIN, signal) : undefined,
       hasImages && !uploadImages ? routes.connector('https://push.clients6.google.com', signal) : undefined,
     ]);
     aborted(signal);
-    return new NativeDirectProvider({ getValidAccessToken: getAccessToken }, {
+    const reuse = connectionMode === 'reuse' && scope?.conversationId && connect;
+    const prepareOpenTurn = async currentSignal => {
+      // Auth and attachments may have outlived the original network snapshot.
+      const fresh = await routes.connector(NATIVE_ORIGIN, currentSignal);
+      return (token, options) => {
+        let lease;
+        const routeKey = fresh.routeKey;
+        if (!routeKey) {
+          pool.clear(scope);
+          report?.({connection:'standard'});
+          return openDirectTurn(token, options, {connect:fresh});
+        }
+        return openDirectTurn(token, options, {
+          connect(origin) {
+            lease = pool.acquire(scope, routeKey, () => fresh(origin));
+            report?.({connection:lease.reused ? 'reused' : 'new'});
+            return lease.session;
+          },
+          release(session, ok) { lease.release(ok); },
+        });
+      };
+    };
+    const client = new NativeDirectProvider({ getValidAccessToken: getAccessToken }, {
       timeoutMs, blobCache: null, downloadImages,
-      openTurn: connect ? (token, options) => openDirectTurn(token, options, { connect }) : openTurn,
+      openTurn: connect ? (token, options) => {
+        report?.({connection:'standard'});
+        return openDirectTurn(token, options, {connect});
+      } : openTurn,
       uploadImages: uploadConnect
         ? (token, images, options) => uploadNativeImages(token, images, options, { connect: uploadConnect })
         : uploadImages,
     });
+    if (!reuse) return client;
+    return { runTurn: (id,body,sink,options) =>
+      client.runTurn(id,body,sink,{...options,prepareOpenTurn}) };
   }
-  const wireTurn = async (accountId, body, signal, options = {}, prepared) => {
-    const client = prepared ?? await transport(signal);
+  const wireTurn = (accountId, body, signal, options, client) => {
     return client.runTurn(accountId, body, () => {}, {
       signal, timeoutMs, bridgeText: splitProtocol, outputMode: 'buffered', requireWireCompletion: true,
       captureContinuation: true, ...options,
@@ -273,7 +302,7 @@ export function createGemini({
   };
   const matchesRemote = (result, expected) => result.continuationHandle
     && (!expected || result.continuationHandle.conversationId === expected);
-  async function verifyContext(scope, check, { model, level, signal, onRequestMetrics, recover }) {
+  async function verifyContext(scope, check, { model, level, signal, onRequestMetrics, recover, connectionMode }) {
     const expected = check.receipt ?? randomBytes(16).toString('hex');
     const text = check.receipt
       ? 'Return only the exact CONTEXT_RECEIPT value from the latest accepted context snapshot. If unknown return UNKNOWN. Do not execute tasks or request tools.'
@@ -283,6 +312,7 @@ export function createGemini({
     report({ mode: 'context_check', reason: check.receipt ? 'receipt_check' : 'connection_check' });
     let result;
     try {
+      const client = await transport(signal, false, scope, connectionMode, report);
       result = await wireTurn(scope.accountId, { model, thinking_level: level, messages }, signal, {
         continuation: { expectedConvId: check.expectedConvId, bytes: check.bytes },
         wireMessages: messages, timeoutMs: Math.min(timeoutMs, CONTEXT_CHECK_TIMEOUT_MS),
@@ -290,13 +320,14 @@ export function createGemini({
           if (name === 'transport_open') report({ providerAttempts: 1,
             sentPromptBytes: data.promptBytes, actualWireBytes: data.bytes });
         } },
-      });
+      }, client);
       aborted(signal);
       verifiedResult(result, model, level);
       if (!matchesReceipt(result.content, expected)) receiptFailed(report, 'value');
       if (!matchesRemote(result, check.expectedConvId)) receiptFailed(report, 'remote');
       if (!continuationStore.finishContextCheck(scope, check, result.continuationHandle, recover)) receiptFailed(report, 'checkpoint');
     } catch (error) {
+      pool.clear(scope);
       continuationStore.finishContextCheck(scope, check, null);
       const failure = safeFailure(error, result?.nativeEvidence ?? error?.nativeEvidence);
       const evidence = failure.nativeEvidence;
@@ -318,22 +349,24 @@ export function createGemini({
       syncVersion: continuationStore.getMapping(scope).syncVersion });
   }
   return Object.freeze({
+    clearConnections(filter) { pool.clear(filter); },
+    closeConnections() { pool.close(); },
     getMapping(query) { return continuationStore.getMapping(query); },
     requestContextCatchUp(query, options) { return continuationStore.markCatchUp(query, options); },
-    requestContextInitialization(query, options) { return continuationStore.markInitialization(query, options); },
+    requestContextInitialization(query, options) { pool.clear(query); return continuationStore.markInitialization(query, options); },
     revokePendingContinuations() { continuationStore.revokePending(); },
-    detachAccount(id, options) { return continuationStore.detachAccount(id, options); },
-    clearContinuations(filter, options) { continuationStore.invalidate(filter, options); },
+    detachAccount(id, options) { pool.clear({accountId:id}); return continuationStore.detachAccount(id, options); },
+    clearContinuations(filter, options) { pool.clear(filter); continuationStore.invalidate(filter, options); },
     blockContinuations(filter, reason) { continuationStore.block?.(filter, reason); },
     retryContinuations(filter) { return continuationStore.allowRetry?.(filter); },
-    async checkContext({ accountId, conversationId, model, thinking, signal, onRequestMetrics, recover = false }) {
+    async checkContext({ accountId, conversationId, model, thinking, signal, onRequestMetrics, recover = false, connectionMode }) {
       const scope = { accountId, conversationId };
       const check = continuationStore.contextCheck(scope);
       if (!check) fail('CONTEXT_CHECK_UNAVAILABLE', 409);
-      await verifyContext(scope, check, { model, level: thinking, signal, onRequestMetrics, recover: recover === true });
+      await verifyContext(scope, check, { model, level: thinking, signal, onRequestMetrics, connectionMode, recover: recover === true });
     },
     async flushContinuations() { await continuationStore.flush?.(); },
-    async generate(accountId, nativeBody, { model = 'gemini-neon', thinking = 2, signal, conversationId, onRequestMetrics } = {}) {
+    async generate(accountId, nativeBody, { model = 'gemini-neon', thinking = 2, signal, conversationId, onRequestMetrics, connectionMode = 'standard' } = {}) {
       let result, wireMessages, ticket, syncedMode, upstreamStarted = false, ticketStarted = false;
       const startedAt = performance.now();
       let requestAttempts = 0, totalWireBytes = 0, firstResponse = false, correcting = false;
@@ -351,6 +384,7 @@ export function createGemini({
         const mappingInput = { ...scope, model, thinking: level, hostContext: prepared.hostContext, sectionUpdates: splitProtocol };
         const scoped = typeof conversationId === 'string' && conversationId.length > 0 && conversationId.length <= 256;
         ticket = scoped ? continuationStore.begin(mappingInput) : null;
+        if (scoped && (ticket?.mode === 'full' || connectionMode !== 'reuse')) pool.clear(scope);
         const serializedTools = serializeContext(prepared.tools);
         const hostSnapshot = `HOST_CONTEXT:\n${serializeContext(prepared.hostContext)}\n\nAVAILABLE_TOOLS:\n`;
         const fullTurn = ticket?.mode !== 'continued';
@@ -389,7 +423,7 @@ export function createGemini({
             historyImages: imageInputs.length, newImages: imageInputs.length });
           await continuationStore.flush?.();
           aborted(signal);
-          const preSync = await transport(signal, imageInputs.length > 0);
+          const preSync = await transport(signal, imageInputs.length > 0, scope, connectionMode, report);
           upstreamStarted = ticketStarted = true;
           const accepted = await wireTurn(accountId, { model, thinking_level: level, messages }, signal, {
             nativeDiagnostic: { event(name, data) {
@@ -504,7 +538,7 @@ export function createGemini({
         });
         await continuationStore.flush?.();
         aborted(signal);
-        const generation = await transport(signal, actualImages.length > 0);
+        const generation = await transport(signal, actualImages.length > 0, scope, connectionMode, report);
         upstreamStarted = ticketStarted = true;
         result = await generation.runTurn(accountId, canonicalBody,
           () => {}, { signal, timeoutMs, outputMode: 'buffered', requireWireCompletion: true,
@@ -556,6 +590,7 @@ export function createGemini({
           const messages = [{ role: 'user', content: splitProtocol ? 'Malformed JSON. Nothing executed. Re-emit only the last answer. No receipt. Never repeat previous actions. ' + OUTPUT : correction }];
           aborted(signal);
           correcting = true;
+          const correctionClient = await transport(signal, false, scope, connectionMode, report);
           const repaired = await wireTurn(accountId, { model, thinking_level: level, messages }, signal, {
             continuation: { expectedConvId: handle.conversationId, bytes: Buffer.from(handle.bytes) },
             wireMessages: messages,
@@ -566,7 +601,7 @@ export function createGemini({
                 sentPromptBytes: generationPromptBytes !== null && Number.isSafeInteger(data.promptBytes) && data.promptBytes >= 0
                   ? contextSyncPromptBytes + generationPromptBytes + data.promptBytes : null });
             } },
-          });
+          }, correctionClient);
           aborted(signal);
           verifiedResult(repaired, model, level);
           if (!validHandle(repaired.continuationHandle) || !matchesRemote(repaired, handle.conversationId))
@@ -603,6 +638,7 @@ export function createGemini({
           session: { mode: syncedMode ?? ticket?.mode ?? 'full', reason: reason ?? 'no_host_session',
             reusable: retained, fullBytes, wireBytes: sentPromptBytes } };
       } catch (error) {
+        if (conversationId && error?.code !== 'CONTINUATION_BUSY') pool.clear({accountId, conversationId});
         if (error?.code === 'INVALID_TOOL_JSON' && error.jsonFraming) report({
           jsonCursor: error.jsonCursor, jsonPayloadBytes: error.jsonPayloadBytes, jsonFraming: error.jsonFraming,
         });

@@ -99,7 +99,7 @@ export function openDirectTurn(
     diagnostic,
     onHeaders,
   } = {},
-  { connect = connectHttp2 } = {},
+  { connect = connectHttp2, release } = {},
 ) {
   if (
     typeof token !== "string" ||
@@ -199,6 +199,8 @@ export function openDirectTurn(
     }
     pingInFlight = false;
   };
+  const onSessionError = () => fail("NATIVE_CONNECTION_FAILED");
+  const onGoaway = code => note('peer_goaway', { goawayCode: code });
   const stop = () => {
     clearTimeout(timer);
     stopPing();
@@ -209,6 +211,13 @@ export function openDirectTurn(
       request?.close(ended ? http2.constants.NGHTTP2_NO_ERROR : http2.constants.NGHTTP2_CANCEL);
     } catch {}
     const session = client;
+    if (release && session) {
+      session.removeListener('error', onSessionError);
+      session.removeListener('goaway', onGoaway);
+      release(session, ended && !error && !connectionEnd && !signal?.aborted &&
+        httpStatus === 200 && (grpcStatus === null || grpcStatus === 0) && !request?.rstCode);
+      return;
+    }
     const destroy = () => { note('local_session_destroy'); try { session?.destroy(); } catch {} };
     if (typeof session?.close !== "function") { destroy(); return; }
     // Graceful session shutdown flushes RST_STREAM before closing the socket.
@@ -341,8 +350,8 @@ export function openDirectTurn(
     } catch {
       detachSocketListeners();
     }
-    client.on("error", () => fail("NATIVE_CONNECTION_FAILED"));
-    if (diagnostic) client.on('goaway', code => note('peer_goaway', { goawayCode: code }));
+    client.on("error", onSessionError);
+    if (diagnostic) client.on('goaway', onGoaway);
     if (Number.isInteger(pingIntervalMs) && pingIntervalMs > 0 && typeof client.ping === "function") {
       let pingSeq = 0, activePingSeq = 0;
       pingTimer = setInterval(() => {

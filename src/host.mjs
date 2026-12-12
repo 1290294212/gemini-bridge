@@ -332,6 +332,7 @@ export async function createHost({
     } catch (error) {
       if (error.code !== 'ENOENT') throw fault('HOST_STORAGE_INVALID', 500);
     }
+    let connectionMode = persisted.connectionMode === 'reuse' ? 'reuse' : 'standard';
     const bindings = new Map(), owned = new Set(), active = new Map();
     const circuits = new Map(), replies = new Map(), errors = new Map();
     const scope = (accountId, cid) => `${accountId}/${cid}`;
@@ -367,7 +368,7 @@ export async function createHost({
     }
     bindings.clear();
     const persist = () => atomicWrite(file, {
-      version: 1, nativeUrl, defaultBinding, bindings: {}, restoreStatus,
+      version: 1, nativeUrl, defaultBinding, bindings: {}, restoreStatus, connectionMode,
       ...(routePipe && restoreStatus === 'routed' ? { routePipe } : {}),
     });
     function ensureOpen() {
@@ -499,7 +500,7 @@ export async function createHost({
       const key = binding && conversationId ? scope(binding.accountId, conversationId) : null;
       const paused = [...circuits.values()].filter(entry => entry.accountId === binding?.accountId);
       return {
-        enabled, closing, conversationId,
+        enabled, closing, conversationId, connectionMode,
         binding,
         defaultBinding: binding, accounts: accountRows, models, mapping,
         request: request ? { status: 'running', startedAt: request.startedAt, model: request.binding.model }
@@ -645,7 +646,7 @@ export async function createHost({
         try {
           assertConnected();
           result = await gemini.generate(binding.accountId, body.request, {
-            model: binding.model, thinking: binding.thinking, conversationId: cid,
+            model: binding.model, thinking: binding.thinking, conversationId: cid, connectionMode,
             signal: AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs)]),
             onRequestMetrics: metrics => requestLog.update(requestId, metrics),
           });
@@ -752,7 +753,7 @@ export async function createHost({
           const controller = new AbortController();
           active.set(conversationId, { controller, binding: defaultBinding, contextCheck: true, startedAt: new Date(now()).toISOString() });
           try {
-            await gemini.checkContext({ ...query, ...(recover ? { recover: true } : {}), signal: controller.signal,
+            await gemini.checkContext({ ...query, connectionMode, ...(recover ? { recover: true } : {}), signal: controller.signal,
               onRequestMetrics: metrics => requestLog.update(requestId, metrics) });
             if (recover) {
               ensureOpen();
@@ -815,6 +816,7 @@ export async function createHost({
       }
       if (!next) {
         monitor.stop();
+        gemini.clearConnections?.();
         for (const request of metadataRequests) request.abort();
       }
     }
@@ -919,6 +921,9 @@ export async function createHost({
         return state({ conversationId });
       },
       async select(input) {
+        if (input.connectionMode !== undefined && !['standard','reuse'].includes(input.connectionMode)) {
+          throw fault('INVALID_SELECTION');
+        }
         const conversationId = input.conversationId != null ? cidValue(input.conversationId) : null;
         const binding = selection(input);
         await serialize(async () => {
@@ -928,7 +933,7 @@ export async function createHost({
           // Token refresh can await network I/O. Recheck host idle after it completes.
           await allIdle(conversationId);
           gemini.revokePendingContinuations?.();
-          const previous = defaultBinding;
+          const previous = defaultBinding, previousMode = connectionMode;
           const switchedAccount = previous && previous.accountId !== binding.accountId && conversationId;
           const target = switchedAccount ? gemini.getMapping?.({ ...binding, conversationId }) : null;
           const catchUp = target?.geminiConversationId && typeof gemini.requestContextCatchUp === 'function'
@@ -938,6 +943,7 @@ export async function createHost({
           const catchUpChanged = catchUp && !target.catchUpPending;
           if (catchUpChanged) gemini.requestContextCatchUp(catchUp);
           defaultBinding = { ...binding, revision: (previous?.revision ?? 0) + 1 };
+          connectionMode = input.connectionMode ?? previousMode;
           bindings.clear();
           try {
             if (catchUpChanged) await gemini.flushContinuations?.();
@@ -945,12 +951,14 @@ export async function createHost({
           }
           catch (error) {
             defaultBinding = previous;
+            connectionMode = previousMode;
             if (catchUpChanged) {
               gemini.requestContextCatchUp(catchUp, { pending: false });
               await gemini.flushContinuations?.();
             }
             throw error;
           }
+          if (connectionMode !== previousMode || (previous && previous.accountId !== binding.accountId)) gemini.clearConnections?.();
           if (catchUp) {
             const key = scope(binding.accountId, conversationId);
             circuits.delete(key);
@@ -969,6 +977,7 @@ export async function createHost({
           defaultBinding = { ...binding, revision: (previous?.revision ?? 0) + 1 };
           try { await persist(); }
           catch (error) { defaultBinding = previous; throw error; }
+          if (previous && previous.accountId !== binding.accountId) gemini.clearConnections?.();
         });
         return state({ conversationId: input.conversationId ?? null });
       },
@@ -1037,6 +1046,7 @@ export async function createHost({
             await checkUnlocked(id);
             await account(id, false);
             await referencesIdle(id);
+            gemini.clearConnections?.({ accountId: id });
             locks.set(id, 'starting');
           }
           try {
@@ -1117,6 +1127,7 @@ export async function createHost({
         if (closePromise) return closePromise;
         closing = true;
         stopChecks();
+        gemini.closeConnections?.();
         for (const request of metadataRequests) request.abort();
         for (const item of active.values()) if (item.contextCheck) item.controller.abort();
         gemini.revokePendingContinuations?.();

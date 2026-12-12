@@ -23,6 +23,22 @@
     [
       "  const note = (name, values) => observeNative(diagnostic, 'event', name, values);\n  note('transport_open', { mode: modeCategory, thinking: thinkingLevel, timeoutMs, bytes: requestBytes });\n  let client,\n",
       "  const note = (name, values) => observeNative(diagnostic, 'event', name, values);\n  note('transport_open', { mode: modeCategory, thinking: thinkingLevel, timeoutMs, bytes: requestBytes,\n    promptBytes: textBytes.length });\n  let client,\n"
+    ],
+    [
+      "  { connect = connectHttp2 } = {},",
+      "  { connect = connectHttp2, release } = {},"
+    ],
+    [
+      "  const stop = () => {",
+      "  const onSessionError = () => fail(\"NATIVE_CONNECTION_FAILED\");\n  const onGoaway = code => note('peer_goaway', { goawayCode: code });\n  const stop = () => {"
+    ],
+    [
+      "    const session = client;\n    const destroy =",
+      "    const session = client;\n    if (release && session) {\n      session.removeListener('error', onSessionError);\n      session.removeListener('goaway', onGoaway);\n      release(session, ended && !error && !connectionEnd && !signal?.aborted &&\n        httpStatus === 200 && (grpcStatus === null || grpcStatus === 0) && !request?.rstCode);\n      return;\n    }\n    const destroy ="
+    ],
+    [
+      "    client.on(\"error\", () => fail(\"NATIVE_CONNECTION_FAILED\"));\n    if (diagnostic) client.on('goaway', code => note('peer_goaway', { goawayCode: code }));",
+      "    client.on(\"error\", onSessionError);\n    if (diagnostic) client.on('goaway', onGoaway);"
     ]
   ],
   "src/native-provider.mjs": [
@@ -45,6 +61,10 @@
     [
       "        fallback: observedFallback, downgradeReason,\n        toolProtocolReason: safe.toolProtocolReason,\n",
       "        fallback: observedFallback, downgradeReason,\n        identityFailure, attributionModel: attributionModel(),\n        toolProtocolReason: safe.toolProtocolReason,\n"
+    ],
+    [
+      "        turn = openTurn(token, { messages, images: attachments, temporaryChat: true,",
+      "        const startTurn = context.prepareOpenTurn\n          ? await bounded(context.prepareOpenTurn(controller.signal)) : openTurn;\n        if (controller.signal.aborted) await deadline;\n        turn = startTurn(token, { messages, images: attachments, temporaryChat: true,"
     ]
   ]
 }

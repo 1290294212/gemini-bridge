@@ -538,7 +538,7 @@ p {
   background: var(--warn);
 }
 
-/* Tab 1 纵向三块：1. 账号配置 / 2. 会话映射与同步 / 3. 紧凑最近请求 */
+/* Tab 1 纵向三块：1. 全局配置 / 2. 会话映射与同步 / 3. 紧凑最近请求 */
 .takeover-sections .section-heading {
   align-items: center;
   flex-wrap: wrap;
@@ -549,7 +549,7 @@ p {
   overflow-wrap: anywhere;
 }
 
-/* 1. 账号配置摘要卡 */
+/* 1. 全局配置摘要卡 */
 .configuration-card {
   padding: 12px 13px;
 }
@@ -564,6 +564,32 @@ p {
   font-weight: 500;
   color: var(--text);
   overflow-wrap: anywhere;
+}
+
+.binding-fields {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 6px 10px;
+}
+.binding-fields > div, .binding-account dd {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+.binding-account { flex-basis: 100%; }
+.binding-fields dt { flex: none; font-size: 11px; }
+.binding-fields dd, #binding-email {
+  margin: 0;
+  min-width: 0;
+  color: var(--text);
+  font-weight: 600;
+}
+.binding-account dd { gap: 7px; }
+.binding-account .badge-tier { flex: none; }
+.binding-fields > div:not(.binding-account) { flex: 0 1 max-content; }
+@media (max-width: 410px) {
+  .binding-fields { font-size: 11px; gap: 5px 8px; padding-inline: 8px; }
 }
 
 .selection-editor {
@@ -1026,6 +1052,8 @@ select {
 .account-field { --field-hue: var(--config-hue); }
 .model-field { --field-hue: var(--mapping-hue); }
 .thinking-field { --field-hue: var(--sync-hue); }
+.connection-field { --field-hue: var(--config-hue); margin-top: 8px; }
+#connection-hint { margin: 5px 0 0; }
 .config-field { min-width: 0; color: color-mix(in srgb, var(--field-hue) 44%, var(--text)); }
 .config-field label { color: inherit; }
 .config-select { position: relative; }
