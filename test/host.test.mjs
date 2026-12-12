@@ -497,13 +497,22 @@ test('a scoped retry leaves other conversations and accounts blocked',async t=>{
   await f.select();await f.host.mode({enabled:true,conversationId:C1});
   assert.equal((await f.post(f.envelope(C2))).status,502);
   const panelState=await f.host.state({conversationId:C1});
-  assert.equal(panelState.lastError.code,'MODEL_DOWNGRADE_REJECTED');
-  assert.equal(panelState.lastError.conversationId,C2);
+  assert.equal(panelState.lastError,null);
+  assert.deepEqual(panelState.otherFailures,[C2.slice(0,8)]);
+  assert.equal(panelState.recovery,null);
+  const owner=await f.host.state({conversationId:C2});
+  assert.equal(owner.lastError.code,'MODEL_DOWNGRADE_REJECTED');
+  assert.equal(owner.recovery,'retry');
+  assert.deepEqual(owner.otherFailures,[]);
+  const global=await f.host.state();
+  assert.equal(global.lastError,null);
+  assert.deepEqual(global.otherFailures,[C2.slice(0,8)]);
   assert.equal(panelState.circuitCount,1);
   const retried=await f.host.retry({conversationId:C1});
-  assert.equal(retried.lastError.conversationId,C2);assert.equal(retried.circuitCount,1);
+  assert.equal(retried.lastError,null);assert.equal(retried.circuitCount,1);
   assert.equal((await f.post(f.envelope(C2))).status,409);
   await f.select(C1,B);
+  assert.deepEqual((await f.host.state({conversationId:C1})).otherFailures,[]);
   assert.equal((await f.host.state({conversationId:C2})).lastError,null);
   assert.equal((await f.post(f.envelope(C2))).status,200);
   await f.select(C1,A);
@@ -677,7 +686,8 @@ test('mapping reset clears only current CID failure and leaves other CID blocked
   await f.select(); await f.host.mode({ enabled: true, conversationId: C1 });
   await f.post(f.envelope(C1)); await f.post(f.envelope(C2)); m.seed();
   const state = await f.host.resetMapping({ ...m.query(), geminiConversationId: 'remote-one' });
-  assert.equal(state.circuitCount, 1); assert.equal(state.lastError.conversationId, C2);
+  assert.equal(state.circuitCount, 1); assert.equal(state.lastError, null);
+  assert.deepEqual(state.otherFailures,[C2.slice(0,8)]);
   assert.equal((await f.post(f.envelope(C2))).status, 409);
   assert.equal((await f.post(f.envelope(C1))).status, 502);
 });
@@ -1280,4 +1290,13 @@ test('new conversation reports global blockers and unlocks on the next idle poll
   assert.equal(idle.host.canSwitch, true);
   assert.equal(idle.host.busySessions, undefined);
   assert.deepEqual(f.cancelCalls, []);
+});
+
+test('successful replies stay with their conversation and clear only its reminder', async t => {
+  const f=await fixture(t);
+  await f.select(); await f.host.mode({enabled:true, conversationId:C1});
+  assert.equal((await f.post(f.envelope(C1))).status,200);
+  assert.equal((await f.host.state({conversationId:C1})).lastReply.conversationId,C1);
+  assert.equal((await f.host.state({conversationId:C2})).lastReply,null);
+  assert.equal((await f.host.state()).lastReply,null);
 });

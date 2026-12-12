@@ -457,7 +457,7 @@ test('request diagnostics show applicable failure evidence and omit unknown fiel
   assert.equal(findAll(page.get('request-log'), el => el.className === 'request-diagnostics').length, 0);
 });
 test('a complete resync reply without a reusable cursor never claims synchronization committed', async () => {
-  const page = await panel({ lastReply: { model: 'gemini-neon', at: '2026-12-11T03:00:00Z',
+  const page = await panel({ lastReply: { conversationId:'conversation-fixture', model: 'gemini-neon', at: '2026-12-11T03:00:00Z',
     session: { mode: 'resynced', reusable: false, fullBytes: 10000, wireBytes: 11000 } } });
   assert.doesNotMatch(page.get('activity').textContent, /同步成功/);
   assert.match(page.get('activity').textContent, /未建立|未提交/);
@@ -504,10 +504,9 @@ test('circuit banner and busy banner surface top-level retry and cancel controls
     lastError: { code: 'MODEL_DOWNGRADE_REJECTED', at: '2026-12-11T03:00:00Z', conversationId: '11111111-1111-4111-8111-111111111111' },
     circuitCount: 1,
   });
-  assert.equal(errorPage.get('circuit-banner').hidden, false);
+  assert.equal(errorPage.get('circuit-banner').hidden, true);
   assert.equal(errorPage.get('retry').hidden, true);
-  assert.match(errorPage.get('circuit-message').textContent, /模型/);
-  assert.match(errorPage.get('circuit-message').textContent, /11111111/);
+  assert.doesNotMatch(errorPage.get('activity').textContent, /模型降级/);
 
   const ownError = await panel({ recovery: 'retry', lastError: { code: 'MODEL_DOWNGRADE_REJECTED', conversationId: 'conversation-fixture' } });
   assert.equal(ownError.get('retry').hidden, false);
@@ -535,7 +534,7 @@ test('an interrupted first initialization requires explicit reset before replay'
 });
 
 test('recent response distinguishes continuation and full replay without claiming token savings', async () => {
-  const recent = { model: 'gemini-neon', at: '2026-12-11T03:00:00Z', toolNames: [],
+  const recent = { conversationId:'conversation-fixture', model: 'gemini-neon', at: '2026-12-11T03:00:00Z', toolNames: [],
     session: { mode: 'continued', reusable: true, fullBytes: 10000, wireBytes: 750 } };
   const continued = await panel({ lastReply: recent });
   assert.match(continued.get('activity').textContent, /会话续接/);
@@ -765,5 +764,20 @@ test('new chat identifies other sessions even in native mode and cannot cancel a
     await [...p.timers.values()].find(t=>t.delay===3000).callback();
     assert.equal(p.get('busy-banner').hidden,true);
     assert.equal(p.get('mode-toggle').disabled,false);
+  }
+});
+
+test('other conversations have an independent non-actionable reminder that clears on polling',async()=>{
+  for(const conversationId of [null,'conversation-fixture']){
+    const p=await panel({conversationId,otherFailures:['0874017f'],circuitCount:1});
+    assert.equal(p.get('circuit-banner').hidden,true);
+    assert.equal(p.get('other-failures').hidden,false);
+    assert.match(p.get('other-failures').textContent,/0874017f/);
+    assert.equal(p.get('retry').hidden,true);
+    assert.equal(p.get('recover-context').hidden,true);
+    p.state.otherFailures=[];
+    await [...p.timers.values()].find(t=>t.delay===3000).callback();
+    assert.equal(p.get('other-failures').hidden,true);
+    assert.equal(p.get('other-failures').textContent,'');
   }
 });

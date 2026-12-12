@@ -436,25 +436,26 @@ function recoveryAction() {
 
 function renderBanners() {
   if (!state) return;
+  const others = state.otherFailures ?? [];
+  const reminder = $('other-failures');
+  const detail = others.length ? `会话 ${others.join('、')} 有暂停的请求，请回到对应会话处理。` : '';
+  if (reminder.textContent !== detail) reminder.textContent = detail;
+  reminder.hidden = !others.length;
   const hasError = !!state.lastError || !!recoveryAction();
   $('circuit-banner').hidden = !hasError;
   if (hasError) {
     const errCode = state.lastError?.code || state.lastError?.error?.code;
     const errTime = state.lastError?.at ? `（${date(state.lastError.at)}）` : '';
-    const errCid = state.lastError?.conversationId;
-    const cidNote = errCid && errCid !== conversationId ? ` · 会话 ${errCid.slice(0, 8)}` : '';
-    const countNote = state.circuitCount > 1 ? `（共 ${state.circuitCount} 个会话待重试）` : '';
     const mapping = currentMapping();
     const detail = recoveryAction() !== 'initialize' && mapping?.status === 'blocked' && !mapping.geminiConversationId && !mapping.syncVersion
       ? '首次初始化未完成。若要重新建立会话，请先取消映射。'
       : errCode ? humanError(errCode) : '上次请求已暂停，已保留同步进度。';
-    const guidance = cidNote ? ' 请回到该会话查看恢复操作。'
-      : recoveryAction() === 'verify' ? ' 发送一次短查询核对原会话回执，不会重发任务。通过后请核对已完成的操作，再回原聊天继续。'
+    const guidance = recoveryAction() === 'verify' ? ' 发送一次短查询核对原会话回执，不会重发任务。通过后请核对已完成的操作，再回原聊天继续。'
       : recoveryAction() === 'initialize' && isSelectionDirty() ? ' 请先保存或取消账号配置修改，再确认恢复操作。'
       : recoveryAction() === 'initialize'
       ? ' 无法确认上次执行结果。请先核对已完成的操作。初始化后下次发送将全量同步，消耗较多额度。'
       : '';
-    $('circuit-message').textContent = detail + guidance + errTime + cidNote + countNote;
+    $('circuit-message').textContent = detail + guidance + errTime;
   }
   const globalBusy = !conversationId && state.host.status === 'busy';
   const showBusy = globalBusy || (state.enabled && state.host.status !== 'idle');
@@ -824,7 +825,9 @@ async function load() {
     const value = await api('/api/state', { conversationId });
     if (epoch !== loadEpoch) return;
     $('connection-error').hidden = true;
-    state = value;
+    // Older sidecars could fall back to a different conversation on the same account.
+    const local = entry => conversationId && entry?.conversationId === conversationId ? entry : null;
+    state = { ...value, lastError: local(value.lastError), lastReply: local(value.lastReply) };
     renderState();
   } catch (error) {
     if (epoch !== loadEpoch) return;

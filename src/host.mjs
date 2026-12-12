@@ -462,16 +462,6 @@ export async function createHost({
         return { status: visible.every(summary => summary.status === 1) ? 'idle' : 'unknown' };
       } catch { return { status: 'unknown' }; }
     }
-    function latestEntry(map, accountId, preferredCid) {
-      const current = preferredCid && map.get(scope(accountId, preferredCid));
-      if (current) return current;
-      let latest = null;
-      for (const [key, entry] of map) {
-        if (!key.startsWith(`${accountId}/`)) continue;
-        if (!latest || String(entry.at ?? '') >= String(latest.at ?? '')) latest = entry;
-      }
-      return latest;
-    }
     function recoveryFor(binding, conversationId) {
       const mapping = gemini.getMapping?.({ ...binding, conversationId });
       if (mapping?.status === 'busy') return 'wait';
@@ -491,6 +481,8 @@ export async function createHost({
           model: binding.model, thinking: binding.thinking })) : null;
       if (mapping && active.has(conversationId)) mapping.status = 'busy';
       const request = active.get(conversationId);
+      const key = binding && conversationId ? scope(binding.accountId, conversationId) : null;
+      const paused = [...circuits.values()].filter(entry => entry.accountId === binding?.accountId);
       return {
         enabled, closing, conversationId,
         binding,
@@ -503,13 +495,14 @@ export async function createHost({
             && !locks.has(defaultBinding?.accountId),
           restoreStatus,
         },
-        lastReply: latestEntry(replies, binding?.accountId, conversationId),
-        lastError: mapping?.blockedReason === 'request_failed' ? errors.get(scope(binding.accountId, conversationId)) ?? null
-          : latestEntry(errors, binding?.accountId, conversationId),
+        lastReply: replies.get(key) ?? null,
+        lastError: errors.get(key) ?? null,
+        otherFailures: paused.filter(entry => entry.conversationId !== conversationId)
+          .slice(-4).reverse().map(entry => entry.conversationId.slice(0, 8)),
         recovery: binding && conversationId && !mapping?.initializePending
           && (circuits.has(scope(binding.accountId, conversationId)) || mapping?.blockedReason === 'request_failed')
           ? recoveryFor(binding, conversationId) : null,
-        circuitCount: [...circuits.values()].filter(entry => entry.accountId === binding?.accountId).length,
+        circuitCount: paused.length,
         requestLog: binding && conversationId
           ? requestLog.list({ accountId: binding.accountId, conversationId }) : [],
       };
