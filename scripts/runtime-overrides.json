@@ -39,6 +39,10 @@
     [
       "    client.on(\"error\", () => fail(\"NATIVE_CONNECTION_FAILED\"));\n    if (diagnostic) client.on('goaway', code => note('peer_goaway', { goawayCode: code }));",
       "    client.on(\"error\", onSessionError);\n    if (diagnostic) client.on('goaway', onGoaway);"
+    ],
+    [
+      "      if (rejectPeerReset()) return;\n      try {\n        reader.finish();",
+      "      if (rejectPeerReset()) return;\n      // Some platforms emit readable end before close without a reset code.\n      if (httpStatus === null) return fail(\"NATIVE_STREAM_CLOSED_EARLY\");\n      try {\n        reader.finish();"
     ]
   ],
   "src/native-provider.mjs": [

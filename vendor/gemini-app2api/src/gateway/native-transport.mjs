@@ -458,6 +458,8 @@ export function openDirectTurn(
       if (closed) return;
       // Node may emit readable 'end' for RST_STREAM(CANCEL). That is not a successful end.
       if (rejectPeerReset()) return;
+      // Some platforms emit readable end before close without a reset code.
+      if (httpStatus === null) return fail("NATIVE_STREAM_CLOSED_EARLY");
       try {
         reader.finish();
         push({ type: "end", httpStatus, grpcStatus });

@@ -163,3 +163,19 @@ test('a peer disconnect on a reused stream never resends or recycles the connect
   assert.notEqual(next.session,first.session);
   assert.equal(f.requests,3);
 });
+
+test('a readable end before any response headers fails even when the peer sends no reset code',async()=>{
+  const {EventEmitter}=await import('node:events');
+  const stream=Object.assign(new EventEmitter(),{rstCode:0,end(){},close(){}});
+  const session=Object.assign(new EventEmitter(),{request:()=>stream});
+  const releases=[];
+  const turn=openDirectTurn('synthetic',{messages:[{role:'user',content:'fixture'}],timeoutMs:2000},
+    {connect:()=>session,release:(_session,ok)=>releases.push(ok)});
+  try {
+    const result=turn.events.next();
+    stream.emit('end');
+    await assert.rejects(result,{code:'NATIVE_STREAM_CLOSED_EARLY'});
+    assert.equal(turn.getSafeStatus().ended,false);
+  } finally {turn.cancel();}
+  assert.deepEqual(releases,[false]);
+});
