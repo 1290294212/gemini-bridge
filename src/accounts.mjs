@@ -3,7 +3,8 @@
  * authenticated POST API and enforce active-turn guards before removal/switching.
  * getAccessToken and importCredential are internal host capabilities, never UI routes.
  */
-import { randomUUID, timingSafeEqual } from 'node:crypto';
+import path from 'node:path';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createVault } from './vault.mjs';
 import { renderOAuthPage } from './oauth-page.mjs';
 import {
@@ -108,6 +109,30 @@ export async function createAccounts({
   fetchGoogleUsageInfo = nativeUsage, fetchGoogleSubscription = nativeSubscription,
 } = {}) {
   const vault = await createVault({ dataDir }), slots = new Map(), logins = new Map();
+  // Separate from credentials so older builds see only active accounts. An
+  // interrupted removal can leave both records; the active slot always wins.
+  const recovery = await createVault({ dataDir: path.join(dataDir, 'recovery') });
+  const identityHash = (id, subject) => createHash('sha256')
+    .update(JSON.stringify(['google', id, subject])).digest('hex');
+  async function recoveryIds(subject, currentId) {
+    const matches = [];
+    try {
+      for (const marker of await recovery.load()) {
+        if (marker.version !== 1 || !/^[a-f0-9]{64}$/.test(marker.digest)
+          || Object.keys(marker).length !== 3) throw Error();
+        if (marker.digest !== identityHash(marker.id, subject)) continue;
+        if (marker.id === currentId) continue;
+        if (slots.has(marker.id)) throw Error();
+        matches.push(marker.id);
+      }
+    } catch { throw fault('CREDENTIAL_STORE_FAILED', 500); }
+    return matches;
+  }
+  // A downgrade can assign a fresh local ID to a previously detached identity.
+  // Only internal verified account records may supply aliases, never the panel.
+  async function previousIds(id) {
+    return recoveryIds(find(id).record.identity.subject, id);
+  }
   const controller = new AbortController();
   const refreshFlights = new Map(), quotaFlights = new Map();
   let closed = false, mutationTail = Promise.resolve(), startingLogins = 0;
@@ -205,8 +230,12 @@ export async function createAccounts({
         return publicAccount(slot);
       }
       if (existing) throw fault('ACCOUNT_ALREADY_EXISTS', 409);
+      const matches = await recoveryIds(identity.subject);
+      if (matches.length > 1) throw fault('CREDENTIAL_STORE_FAILED', 500);
+      const id = matches[0] ?? randomUUID();
+      checkActive();
       const record = {
-        version: 1, id: randomUUID(), identity, tokens: normalized, note: note ?? '', status: 'ready',
+        version: 1, id, identity, tokens: normalized, note: note ?? '', status: 'ready',
         createdAt: stamp(now()), updatedAt: stamp(now()), quota: safeQuota(null), subscription: safeSubscription(null),
       };
       await persist(record);
@@ -342,11 +371,20 @@ export async function createAccounts({
       await persist(record); slot.record = record; return publicAccount(slot);
     });
   }
-  async function remove(id) {
+  async function remove(id, { keepMappings = false } = {}) {
     return mutate(async () => {
       const slot = find(id);
-      try { await vault.remove(id); } catch { throw fault('CREDENTIAL_STORE_FAILED', 500); }
+      try {
+        if (keepMappings) {
+          await recovery.write(id, { version: 1, id, digest: identityHash(id, slot.record.identity.subject) });
+        } else await recovery.remove(id);
+        for (const prior of await previousIds(id)) await recovery.remove(prior);
+        await vault.remove(id);
+      } catch { throw fault('CREDENTIAL_STORE_FAILED', 500); }
       slots.delete(id); slot.epoch++;
+      // A fresh authorization can reuse the ID, never an earlier in-flight operation.
+      refreshFlights.delete(id);
+      quotaFlights.delete(id);
       for (const login of logins.values()) {
         if (login.accountId === id) login.accountId = null;
       }
@@ -455,5 +493,5 @@ export async function createAccounts({
     controller.abort();
     await mutationTail;
   }
-  return { list, startLogin, loginStatus, completeLogin, cancelLogin, rename, remove, getAccessToken, importCredential, refreshQuota, close };
+  return { list, previousIds, startLogin, loginStatus, completeLogin, cancelLogin, rename, remove, getAccessToken, importCredential, refreshQuota, close };
 }

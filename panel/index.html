@@ -16,8 +16,7 @@
         <img class="mark" src="/logo.svg" alt="" width="26" height="26" aria-hidden="true">
         <div class="brand-title">
           <h1>Gemini Bridge for Antigravity</h1>
-          <span class="badge">v1.4.8</span>
-          <button id="check-updates" class="subtle" type="button">检查更新</button>
+          <button id="check-updates" class="badge version-tag" type="button" title="点击检测最新版本" aria-label="v2.0.0，点击检测最新版本"><span class="version-dot" aria-hidden="true"></span>v2.0.0</button>
           <a id="download-update" hidden target="_blank" rel="noopener noreferrer">下载更新</a>
         </div>
       </div>
@@ -34,8 +33,9 @@
       </div>
       <div id="takeover-indicator" class="takeover-pill" hidden>
         <span class="pulse-dot" aria-hidden="true"></span>
-        <span id="takeover-text">Gemini 接管会话中</span>
+        <span id="takeover-text">接管已开启 · 等待宿主请求</span>
       </div>
+      <button id="renew-route" class="subtle" type="button" hidden>重新连接接管通道</button>
       <p id="mode-help" class="muted">读取插件的实际状态。</p>
       <p id="connection-error" class="error" role="status" hidden></p>
       <div class="status-strip">
@@ -180,9 +180,24 @@
 
     <div id="panel-accounts" class="tab-panel" role="tabpanel" aria-labelledby="tab-accounts" hidden>
       <section class="card" aria-labelledby="accounts-title">
-        <div class="section-heading">
+        <div class="section-heading accounts-heading">
           <h2 id="accounts-title">Gemini 账号与额度</h2>
-          <button id="add-account" class="subtle" type="button">＋ 添加账号</button>
+          <div class="account-controls">
+            <select id="account-sort" aria-label="账号排序" title="当前配置始终置顶，其他账号按所选方式排序">
+              <option value="default">默认</option>
+              <option value="5h">5H额度</option>
+              <option value="7d">7D额度</option>
+              <option value="reset5h">5H刷新</option>
+              <option value="reset7d">7D刷新</option>
+              <option value="collected">采集时间</option>
+            </select>
+            <button id="account-order" type="button" data-order="asc" disabled aria-label="正序">
+              <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M5 16V4m-3 3 3-3 3 3M11 5h2m-2 5h4m-4 5h7"/>
+              </svg>
+            </button>
+            <button id="add-account" class="subtle" type="button">＋ 添加账号</button>
+          </div>
         </div>
         <div id="accounts-list" class="accounts-list">
           <p class="muted">尚未添加账号。</p>
@@ -259,14 +274,20 @@
     </form>
   </dialog>
 
-  <dialog id="remove-dialog" aria-labelledby="remove-title">
-    <h2 id="remove-title">移除本机账号</h2>
-    <p id="remove-error" class="error" role="alert" hidden></p>
+  <dialog id="remove-dialog" aria-labelledby="remove-title" aria-describedby="remove-account-label remove-description remove-cost">
+    <h2 id="remove-title">确认移除此账号？</h2>
     <p id="remove-account-label" class="remove-target"></p>
-    <p class="muted">将删除本机授权和对应会话绑定，其他 Google 登录不受影响。</p>
+    <p id="remove-current" hidden>这是当前配置的账号。移除后需重新选择接管账号。</p>
+    <p id="remove-description">将移除本机授权、备注和额度缓存。Google 账号和 Gemini 云端对话不受影响。</p>
+    <label class="keep-mappings">
+      <input id="keep-mappings" type="checkbox" checked aria-describedby="remove-cost">
+      保留会话映射和同步进度
+    </label>
+    <p id="remove-cost" class="muted"></p>
+    <p id="remove-error" class="error" role="alert" hidden></p>
     <div class="actions">
-      <button id="confirm-remove" class="danger" type="button">移除账号</button>
-      <button id="cancel-remove" type="button">取消</button>
+      <button id="cancel-remove" type="button" autofocus>取消</button>
+      <button id="confirm-remove" class="danger" type="button">确认移除</button>
     </div>
   </dialog>
   <dialog id="sync-context-dialog" aria-labelledby="sync-context-title" aria-describedby="sync-context-description sync-context-mismatch">

@@ -9,7 +9,7 @@ import { pluginName } from '../src/plugin-info.mjs';
 
 const source = fileURLToPath(new URL('../', import.meta.url));
 const execute = promisify(execFile);
-const runtimeEntries = ['plugin.json', 'sidecars', 'src', 'vendor', 'panel', 'assets', 'README.md', 'LICENSE',
+const runtimeEntries = ['plugin.json', 'hooks.json', 'sidecars', 'src', 'vendor', 'panel', 'assets', 'README.md', 'LICENSE',
   'THIRD_PARTY_NOTICES.md', 'install.command', 'install.sh', 'install.cmd', 'scripts/install.mjs'];
 const semver = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
 
@@ -93,7 +93,7 @@ export async function installPlugin({ packageDir = source, configDir, ensureAppC
       await assertPackageTree(filename);
       await fs.cp(filename, path.join(staged, entry), { recursive: true, force: false, errorOnExist: true });
     }
-    for (const entry of ['src/main.mjs', 'sidecars/bridge/sidecar.json', 'panel/index.html']) {
+    for (const entry of ['src/main.mjs', 'src/pre-invocation.mjs', 'sidecars/bridge/sidecar.json', 'panel/index.html']) {
       if (!(await fs.stat(path.join(staged, entry))).isFile()) throw Error('安装包文件不完整。');
     }
     // Import only. main.mjs does not start the Sidecar when imported.

@@ -1,3 +1,4 @@
+import { sectionIndex, sectionDelta } from './system-sections.mjs';
 import { createHash } from 'node:crypto';
 import { MAX_CONTINUATION_BYTES, MAX_CONVERSATION_ID_LENGTH } from '../vendor/gemini-app2api/src/gateway/native-response-limits.mjs';
 
@@ -226,6 +227,9 @@ function validateRecord(record) {
 
 /** A known account+host conversation never becomes first-use through time, errors or restart. */
 export class ContinuationStore {
+  // Only a committed contextFieldHashes object becomes a future baseline.
+  // The WeakMap never serializes instructions or changes the checkpoint schema.
+  #sectionIndexes = new WeakMap();
   #entries = new Map();
   #pending = new Map();
   #progress = new Map();
@@ -307,7 +311,7 @@ export class ContinuationStore {
     }
     return true;
   }
-  begin({ accountId, conversationId, model, thinking, hostContext }) {
+  begin({ accountId, conversationId, model, thinking, hostContext, sectionUpdates = false }) {
     const key = scopeKey({ accountId, conversationId });
     if (this.#pending.has(key) || this.#checking.has(key)) fail('CONTINUATION_BUSY');
     if (!plain(hostContext) || !Array.isArray(hostContext.contents)) throw new TypeError('Invalid continuation context');
@@ -349,6 +353,7 @@ export class ContinuationStore {
     if (mode === 'continued') {
       ticket.continuation = { expectedConvId: prior.handle.conversationId, bytes: Buffer.from(prior.handle.bytes) };
       ticket.hasHistoricalGap = historicalGap;
+      if (prior.toolCalls.length > 1) ticket.previousCallIds = prior.toolCalls.map(call => call.id);
       if (prior.verifiedRecovery) ticket.verifiedRecovery = true;
       ticket.stagedContext = Boolean(prior.receipt && prior.prefixLength === prior.progress.syncedMessageCount);
       ticket.deltaContext = {
@@ -357,6 +362,16 @@ export class ContinuationStore {
         removedContextFields: Object.keys(prior.contextFieldHashes).filter(field => !Object.hasOwn(contextFieldHashes, field)),
         contents: copy(suffix),
       };
+    }
+    if (sectionUpdates && context.systemInstruction) {
+      const previous = prior && this.#sectionIndexes.get(prior.contextFieldHashes);
+      const unchanged = prior?.contextFieldHashes.systemInstruction === contextFieldHashes.systemInstruction;
+      const next = unchanged && previous ? previous.index : sectionIndex(context.systemInstruction);
+      if (next) this.#sectionIndexes.set(contextFieldHashes, { index: next, model, thinking });
+      if (previous && !unchanged && mode === 'continued' && !ticket.verifiedRecovery
+        && previous.model === model && previous.thinking === thinking) {
+        ticket.systemSections = sectionDelta(previous.index, context.systemInstruction);
+      }
     }
     const entry = prior ? { ...prior } : {
       accountId, conversationId, model: null, thinking: null, status: 'blocked', blockedReason: 'interrupted',
@@ -382,13 +397,37 @@ export class ContinuationStore {
       this.#progress.delete(retired);
     }
   }
-  commit(ticket, { handle, assistant, receipt }) {
+  // If persistence fails before delivery, the host never sees this assistant.
+  // Keep the previous verified prefix, never an undelivered tool request.
+  async commitAndFlush(ticket, result) {
+    const pending = [...this.#pending.values()].find(item => item.ticket === ticket);
+    if (!pending) return false;
+    const { entry } = pending;
+    const key = scopeKey(entry);
+    const before = { ...entry };
+    const retained = this.commit(ticket, result);
+    try { await this.flush?.(); }
+    catch (error) {
+      if (this.#entries.get(key) === entry) {
+        this.#block(before, 'request_failed');
+        this.#entries.set(key, before);
+        this.#rememberProgress(key, before);
+      }
+      throw error;
+    }
+    return retained;
+  }
+  commit(ticket, { handle, assistant, receipt, inlineReceipt }) {
     const found = [...this.#pending.entries()].find(([, pending]) => pending.ticket === ticket);
     if (!found) return false;
     const [key, pending] = found, { entry } = pending;
     this.#pending.delete(key);
     const staged = typeof receipt === 'string' && RECEIPT.test(receipt) && ticket.mode !== 'continued';
     const handleOK = validHandle(handle) && (!ticket.continuation || handle.conversationId === ticket.continuation.expectedConvId);
+    if (inlineReceipt != null && (staged || ticket.mode !== 'full' || ticket.reason !== 'first_request'
+      || typeof inlineReceipt !== 'string' || !RECEIPT.test(inlineReceipt) || !handleOK || pending.media || !pending.contents.length)) {
+      this.#block(entry, 'invalid_handle'); return false;
+    }
     if (staged && (!handleOK || pending.media || !pending.contents.length)) {
       this.#block(entry, 'invalid_handle'); return false;
     }
@@ -421,6 +460,7 @@ export class ContinuationStore {
     entry.prefixHashes = prefixHashes;
     entry.semanticPrefixHash = semanticHistoryHash(staged ? pending.contents : [...pending.contents, assistant]);
     if (staged) entry.receipt = receipt;
+    else if (inlineReceipt) entry.receipt = inlineReceipt;
     else if (ticket.mode !== 'continued') delete entry.receipt;
     delete entry.verifiedRecovery;
     entry.toolCalls = calls; entry.status = 'mapped'; entry.blockedReason = null;
@@ -481,6 +521,36 @@ export class ContinuationStore {
       this.#pending.delete(key); this.#block(entry, reason);
       this.#checking.delete(key);
     }
+  }
+  detachAccount(accountId, { keepMappings = true, previousIds = [] } = {}) {
+    const ids = new Set([accountId, ...previousIds]);
+    const affected = ([, entry]) => ids.has(entry.accountId);
+    const entries = [...this.#entries].filter(affected);
+    if (entries.some(([key]) => this.#pending.has(key) || this.#checking.has(key))) fail('CONTINUATION_BUSY');
+    const progress = [...this.#progress].filter(affected);
+    const clear = () => {
+      for (const id of ids) this.invalidate({ accountId: id }, { forgetProgress: true });
+    };
+    clear();
+    if (keepMappings) {
+      // Current mappings take precedence over copies left by an older build.
+      entries.sort(([,a], [,b]) => Number(b.accountId === accountId) - Number(a.accountId === accountId));
+      for (const [, entry] of entries) {
+        const saved = { ...entry, accountId };
+        const key = scopeKey(saved);
+        if (this.#entries.has(key)) continue;
+        // A prior explicit reset must never spend quota after re-authorization.
+        delete saved.initializePending;
+        if (canContinue(saved)) saved.catchUpPending = true;
+        this.#entries.set(key, saved);
+        this.#rememberProgress(key, saved);
+      }
+    }
+    return () => {
+      clear();
+      for (const [key, entry] of entries) this.#entries.set(key, entry);
+      for (const [key, entry] of progress) this.#progress.set(key, entry);
+    };
   }
   invalidate({ accountId, conversationId } = {}, { forgetProgress = false } = {}) {
     for (const collection of [this.#entries, ...(forgetProgress ? [this.#progress] : [])]) {

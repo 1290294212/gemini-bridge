@@ -1330,18 +1330,23 @@ button.subtle:hover:not(:disabled) {
   border-top: 1px solid var(--hairline);
 }
 
+.account-actions .account-note-btn { --action-hue: #2176ff; }
+.account-actions .quota-refresh-btn { --action-hue: #00ad55; }
+.account-actions .account-reauth-btn { --action-hue: #983fff; }
+.account-actions .account-remove-btn { --action-hue: #ff3131; }
+
 .account-actions button {
   min-height: 21px;
   padding: 1px 6px;
   border-color: transparent;
-  color: var(--soft);
+  color: color-mix(in srgb, var(--action-hue) 57%, var(--text));
   font-size: 10.5px;
   white-space: nowrap;
 }
 
-.account-actions button:hover:not(:disabled) {
+.account-actions button:is(:hover, :focus-visible):not(:disabled) {
   border-color: transparent;
-  color: var(--text);
+  background: color-mix(in srgb, currentColor 10%, transparent);
 }
 
 /* 使用额度进度条与状态 */
@@ -1471,7 +1476,22 @@ dialog::backdrop {
   background: color-mix(in srgb, var(--danger) 10%, transparent);
 }
 
+#remove-current { color: var(--warn); }
+.keep-mappings {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 12px;
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+}
+#keep-mappings { width: 14px; min-height: 0; height: 14px; margin: 0; accent-color: var(--accent); cursor: inherit; }
+#remove-cost[data-purge="true"] { color: var(--danger); }
 .remove-target {
+  padding: 7px 9px;
+  border-radius: var(--radius-inset);
+  background: var(--surface-inset);
   font-weight: 600;
   overflow-wrap: anywhere;
 }
@@ -1624,3 +1644,82 @@ dialog::backdrop {
 .network-badge::before { content: ''; width: 5px; height: 5px; border-radius: 50%; background: var(--net-color); }
 .network-footer { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 18px; border-top: 1px solid var(--hairline); background: var(--surface-card); }
 #network-recheck { color: var(--accent-fg); border: 0; background: transparent; padding: 4px 0 4px 6px; font-size: 11px; }
+
+.takeover-pill.uncertain {
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 9%, transparent);
+  border-color: color-mix(in srgb, var(--warn) 36%, var(--line));
+}
+.uncertain .pulse-dot { background: currentColor; }
+.uncertain .pulse-dot::after { display: none; }
+
+.topbar .version-tag {
+  min-height: 21px;
+  gap: 6px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+.topbar .brand-title > .version-tag:hover {
+  border-color: var(--tag-blue);
+  background: color-mix(in srgb, var(--tag-blue) 23%, var(--surface));
+}
+.version-tag:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.version-tag .version-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  position: relative;
+}
+.version-tag[data-available="true"] .version-dot { background: #ff942e; }
+@media (prefers-reduced-motion: no-preference) {
+  .version-tag[data-available="true"] .version-dot::after {
+    content: "";
+    position: absolute;
+    inset: -2px;
+    border-radius: inherit;
+    background: inherit;
+    animation: update-breathe 1.9s ease-in-out infinite;
+  }
+}
+@keyframes update-breathe {
+  0%, 100% { opacity: 0.08; transform: scale(0.75); }
+  50% { opacity: 0.38; transform: scale(1.32); }
+}
+
+.accounts-heading {
+  flex-wrap: wrap;
+  gap: 5px 8px;
+}
+.account-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-inline-start: auto;
+}
+#account-sort {
+  width: auto;
+  min-height: 25px;
+  padding: 2px 5px;
+  font-size: 11px;
+  color: var(--accent-fg);
+  background-color: color-mix(in srgb, var(--accent) 6%, var(--surface));
+  border-color: color-mix(in srgb, var(--accent) 24%, var(--line));
+}
+#account-sort:hover, #account-sort:focus-visible { border-color: var(--accent); }
+#account-sort option { color: var(--text); background: var(--surface); }
+.account-controls #add-account { padding-inline: 3px; }
+
+#account-order {
+  min-height: 25px;
+  width: 25px;
+  padding: 0;
+  color: var(--accent-fg);
+  background: color-mix(in srgb, var(--accent) 6%, var(--surface));
+  border-color: color-mix(in srgb, var(--accent) 24%, var(--line));
+}
+#account-order:hover:not(:disabled), #account-order:focus-visible { border-color: var(--accent); }
+#account-order[data-order="desc"] svg { transform: scaleY(-1); }

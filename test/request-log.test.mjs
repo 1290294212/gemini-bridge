@@ -297,3 +297,24 @@ test('JSON failure diagnostics retain only bounded cursor, framing and size', ()
   assert.equal(entry.jsonFraming, 'unframed');
   assert.ok(!JSON.stringify(entry).includes('private-text'));
 });
+
+test('preview: bounded output and receipt modes contain no response text',()=>{
+  const log=new RequestLog(),id=start(log);
+  log.update(id,{replyFormat:'final',snapshotMode:'inline'});
+  log.update(id,{replyFormat:'private-code',snapshotMode:'private-token'});
+  const [row]=log.list(scope);
+  assert.equal(row.replyFormat,'final');
+  assert.equal(row.snapshotMode,'inline');
+  assert.doesNotMatch(JSON.stringify(row),/private-/);
+});
+
+test('system update diagnostics only retain bounded counts and enums',()=>{
+  const log=new RequestLog(),id=start(log);
+  log.update(id,{systemMode:'sections',systemSavedBytes:42100,systemSentBytes:805,deltaMessageBytes:180});
+  log.update(id,{systemMode:'private-text',systemSavedBytes:-1,systemSentBytes:Infinity,deltaMessageBytes:'private-text'});
+  const [row]=log.list(scope);
+  assert.equal(row.systemMode,'sections');
+  assert.equal(row.systemSavedBytes,42100);
+  assert.equal(row.systemSentBytes,805);
+  assert.equal(row.deltaMessageBytes,180);
+});

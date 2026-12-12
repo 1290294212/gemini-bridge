@@ -1,3 +1,4 @@
+import { routeMonitor, scheduleRouteCheck as schedule } from './route-monitor.mjs';
 import http from 'node:http';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -302,8 +303,8 @@ function cidValue(value) {
 
 /** Dependencies may be services or factories; factories run only after the owner lock. */
 export async function createHost({
-  dataDir, accounts, gemini, models = MODELS, rpc = createRpc(), nativeUrl,
-  fetchImpl = fetch, timeoutMs = 180000, reconnectMs = 0, now = Date.now, readParentCommand,
+  dataDir, accounts, gemini, models = MODELS, rpc = createRpc(), nativeUrl, routePipe,
+  fetchImpl = fetch, timeoutMs = 180000, reconnectMs = 0, now = Date.now, readParentCommand, scheduleRouteCheck = schedule,
 } = {}) {
   if (typeof dataDir !== 'string' || !accounts || !gemini) {
     throw fault('HOST_STORAGE_INVALID', 500);
@@ -333,6 +334,7 @@ export async function createHost({
     const requestLog = new RequestLog({ now });
     const locks = new Map(), loginAccounts = new Map();
     let defaultBinding = null, enabled = false, closing = false, closePromise;
+    const monitor = routeMonitor(now);
     let restoreStatus = 'pending', tail = Promise.resolve();
     const modelIds = new Set(models.map(model => model.id));
     function selection(input) {
@@ -361,6 +363,7 @@ export async function createHost({
     bindings.clear();
     const persist = () => atomicWrite(file, {
       version: 1, nativeUrl, defaultBinding, bindings: {}, restoreStatus,
+      ...(routePipe && restoreStatus === 'routed' ? { routePipe } : {}),
     });
     function ensureOpen() {
       if (closing) throw fault('HOST_CLOSING', 503);
@@ -413,19 +416,26 @@ export async function createHost({
       if (summaryBusy(summary)) throw fault('HOST_BUSY', 409);
       if (summary.status !== 1) throw fault('HOST_STATUS_UNKNOWN', 409);
     }
-    async function allIdle(currentCid = null) {
+    async function allIdle(currentCid = null, waitingId = null, live = () => true) {
       if (active.size) throw fault('HOST_BUSY', 409);
       const visible = await loadedSummaries();
       const ids = new Set();
       if (currentCid) ids.add(currentCid);
       for (const summary of visible) {
+        if (summary.conversationId === waitingId) continue;
         ids.add(summary.conversationId);
         summaryIdle(summary);
       }
-      for (const id of ids) await idle(id);
+      for (const id of ids) {
+        if (!live() || closing) throw fault('HOST_CLOSING',503);
+        await idle(id);
+      }
       // An old owned conversation can be unloaded. Only an explicit host
       // NotFound outside the current and visible set retires this ownership.
-      for (const id of owned) if (!ids.has(id)) await idle(id, { allowUnloaded: true });
+      for (const id of owned) if (id !== waitingId && !ids.has(id)) {
+        if (!live() || closing) throw fault('HOST_CLOSING',503);
+        await idle(id, { allowUnloaded: true });
+      }
     }
     async function account(id, requireReady = true) {
       const found = (await accounts.list()).find(value => value.id === id);
@@ -493,7 +503,7 @@ export async function createHost({
           ...current,
           canSwitch: current.status === 'idle' && active.size === 0
             && !locks.has(defaultBinding?.accountId),
-          restoreStatus,
+          restoreStatus, route: monitor.status(), routeLastSeen: monitor.lastSeen(),
         },
         lastReply: replies.get(key) ?? null,
         lastError: errors.get(key) ?? null,
@@ -537,6 +547,7 @@ export async function createHost({
         if (!GENERATION_METHODS.has(route) && !METADATA_METHODS.has(route)) throw fault('NOT_FOUND', 404);
         const body = await readJson(req, 4 * 1024 * 1024);
         if (METADATA_METHODS.has(route)) {
+          monitor.observe();
           const headers = {};
           for (const name of ['authorization', 'content-type', 'x-goog-api-client', 'x-goog-user-project', 'user-agent']) {
             if (typeof req.headers[name] === 'string') headers[name] = req.headers[name];
@@ -563,6 +574,7 @@ export async function createHost({
           return;
         }
         cid = cidValue(body.request?.labels?.cascade_id);
+        monitor.observe();
         const candidates = [body.labels?.cascade_id, body.request?.conversationId, body.conversationId]
           .filter(value => value !== undefined);
         if (candidates.some(value => typeof value !== 'string' || value.toLowerCase() !== cid)) {
@@ -787,12 +799,85 @@ export async function createHost({
       return state({ conversationId });
     }
 
+    async function setRoute(next) {
+      ensureOpen();
+      if (next) monitor.start();
+      try { await invoke('setEndpoint', next ? proxyUrl : nativeUrl); }
+      catch (error) {
+        if (enabled) monitor.fail();
+        else monitor.stop();
+        throw error;
+      }
+      if (!next) monitor.stop();
+    }
+    async function renewalPreflight(cid = null) {
+      if (!defaultBinding) throw fault('BINDING_REQUIRED', 409);
+      await checkUnlocked(defaultBinding.accountId);
+      await account(defaultBinding.accountId);
+      await allIdle(cid);
+    }
+    let checking = false;
+    const stopChecks = scheduleRouteCheck(async () => {
+      if (!enabled || closing || checking || active.size || monitor.status() !== 'stale') return;
+      checking = true;
+      try {
+        await serialize(async () => {
+          if (!enabled || active.size || monitor.status() !== 'stale') return;
+          await renewalPreflight();
+          if (closing || active.size || monitor.status() !== 'stale') return;
+          await setRoute(true);
+        });
+      } catch (error) {
+        if (!closing && enabled && error.code !== 'HOST_BUSY') monitor.fail();
+      } finally { checking = false; }
+    });
+
     return Object.freeze({
       proxyUrl, state,
-      async mode({ enabled: next, conversationId = null }) {
+      async preflight({conversationId,invocationNum,live=()=>true}) {
+        const id = cidValue(conversationId);
+        if (!Number.isSafeInteger(invocationNum) || invocationNum < 0) return false;
+        const deadline = Date.now()+15000;
+        return serialize(async()=>{
+          if (!enabled) return true;
+          if (!defaultBinding || !live() || closing || active.size) return false;
+          const route = monitor.status();
+          if (['failed','paused','unconfirmed','off'].includes(route)) return false;
+          if (invocationNum > 0 && route === 'observed') return true;
+          const awaitTraffic = async ownsRenewal => {
+            while (!closing && live() && Date.now() < deadline) {
+              const status = monitor.status();
+              if (status === 'observed') return true;
+              if (status !== 'pending') return false;
+              await new Promise(resolve => setTimeout(resolve, 50));
+            }
+            if (ownsRenewal && monitor.status() === 'pending') monitor.fail();
+            return false;
+          };
+          // An idle renewal may already be awaiting its first metadata request.
+          if (invocationNum > 0 && route === 'pending') return awaitTraffic(false);
+          await checkUnlocked(defaultBinding.accountId);
+          await account(defaultBinding.accountId);
+          // This conversation is waiting in the pre-invocation hook and cannot
+          // generate until we return. Do not change routes during any other turn.
+          try { await allIdle(null, id, () => live() && Date.now()<deadline); }
+          catch { return false; }
+          if (active.size || closing || !live() || Date.now()>=deadline) return false;
+          if (invocationNum > 0 && monitor.status() === 'observed') return true;
+          await setRoute(true);
+          return awaitTraffic(true);
+        });
+      },
+      async mode({ enabled: next, conversationId = null, renew = false }) {
         if (conversationId !== null) conversationId = cidValue(conversationId);
         if (typeof next !== 'boolean') throw fault('INVALID_REQUEST');
         await serialize(async () => {
+          if (renew === true) {
+            if (!next || !enabled) throw fault('MODE_DISABLED',409);
+            await renewalPreflight(conversationId);
+            await setRoute(true);
+            return;
+          }
           if (next === enabled) return;
           if (next) {
             const binding = defaultBinding;
@@ -803,10 +888,25 @@ export async function createHost({
           }
           await allIdle(conversationId);
           gemini.revokePendingContinuations?.();
-          await invoke('setEndpoint', next ? proxyUrl : nativeUrl);
-          enabled = next;
-          restoreStatus = next ? 'routed' : 'restored';
-          await persist();
+          if (next) {
+            // Make the guard durable before routing. If activation fails, undo
+            // the intent while the serialized queue still excludes new turns.
+            restoreStatus = 'routed';
+            try {
+              await persist();
+              await setRoute(true);
+              enabled = true;
+            } catch (error) {
+              restoreStatus = 'restored';
+              await persist().catch(() => {});
+              throw error;
+            }
+          } else {
+            await setRoute(false);
+            enabled = false;
+            restoreStatus = 'restored';
+            await persist();
+          }
         });
         return state({ conversationId });
       },
@@ -966,25 +1066,39 @@ export async function createHost({
         ensureOpen();
         return accounts.rename(accountId, note);
       },
-      async remove({ accountId }) {
+      async remove({ accountId, keepMappings = false }) {
+        // Clients predating the checkbox promised deletion of local mappings.
+        if (typeof keepMappings !== 'boolean') throw fault('INVALID_REQUEST');
         return serialize(async () => {
           await checkUnlocked(accountId);
+          await account(accountId, false);
           await referencesIdle(accountId);
-          gemini.clearContinuations?.({ accountId }, { forgetProgress: true });
-          await gemini.flushContinuations?.();
           locks.set(accountId, 'remove');
+          const previous = defaultBinding;
+          let undo, result;
           try {
-            const result = await accounts.remove(accountId);
-            for (const entries of [circuits, replies, errors]) {
-              for (const key of entries.keys()) if (key.startsWith(`${accountId}/`)) entries.delete(key);
-            }
-            if (defaultBinding?.accountId === accountId) {
+            const previousIds = await accounts.previousIds?.(accountId) ?? [];
+            if (gemini.detachAccount) undo = gemini.detachAccount(accountId, { keepMappings, previousIds });
+            else if (!keepMappings) gemini.clearContinuations?.({ accountId }, { forgetProgress: true });
+            await gemini.flushContinuations?.();
+            if (previous?.accountId === accountId) {
               defaultBinding = null;
-              owned.clear();
+              await persist();
             }
-            await persist();
-            return result;
+            result = await accounts.remove(accountId, { keepMappings });
+          } catch (error) {
+            if (undo) undo();
+            const restoreBinding = previous !== defaultBinding;
+            defaultBinding = previous;
+            if (undo) await gemini.flushContinuations?.();
+            if (restoreBinding) await persist();
+            throw error;
           } finally { locks.delete(accountId); }
+          if (previous?.accountId === accountId) owned.clear();
+          for (const entries of [circuits, replies, errors]) {
+            for (const key of entries.keys()) if (key.startsWith(accountId + '/')) entries.delete(key);
+          }
+          return result;
         });
       },
       async quota({ accountId }) {
@@ -994,6 +1108,7 @@ export async function createHost({
       close() {
         if (closePromise) return closePromise;
         closing = true;
+        stopChecks();
         for (const item of active.values()) if (item.contextCheck) item.controller.abort();
         gemini.revokePendingContinuations?.();
         closePromise = (async () => {

@@ -90,13 +90,19 @@ async function panel(initialOverrides = {}) {
     ...initialOverrides,
   };
   let stateFails = false, loginResolve, statusResolve, delayedStatus = false, delayedState = false, stateResolve;
-  const document = { hidden: false, getElementById: get, createElement: tag => new Element(tag), addEventListener() {} };
+  let clock = Date.now(), holdQuota = false, rejectQuota;
+  const document = { hidden: false, getElementById: get, createElement: tag => new Element(tag), addEventListener(event,fn) {this[event]=fn;} };
   const window = {
     sidecar: {
       conversationId: state.conversationId,
       async fetch(route, options) {
         const body = JSON.parse(options.body);
         requests.push({ route, body });
+        if (route === '/api/account/quota' && holdQuota) {
+          holdQuota = false;
+          return new Promise((_, reject) => { rejectQuota = reject; });
+        }
+        if (route === '/api/updates/check') return {ok:true,json:async()=>state.update ?? {status:'current',latest:'1.4.8'}};
         if (route === '/api/state' && stateFails) throw Object.assign(new Error(), { code: 'HOST_RPC_FAILED' });
         if (route === '/api/state' && delayedState) {
           delayedState = false;
@@ -138,18 +144,21 @@ async function panel(initialOverrides = {}) {
   const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
   await new AsyncFunction(
     'window', 'document', 'setInterval', 'clearInterval', 'setTimeout', 'clearTimeout',
-    'quotaView', 'countdown', 'humanError', 'tierLabel', 'loginExpiryText',
+    'Date', 'quotaView', 'countdown', 'humanError', 'tierLabel', 'loginExpiryText',
     source,
   )(
     window, document, setInterval, clearInterval, setTimeout, clearTimeout,
-    quotaView, countdown, humanError, tierLabel, loginExpiryText,
+    class extends Date { static now(){return clock;} }, quotaView, countdown, humanError, tierLabel, loginExpiryText,
   );
   await new Promise(resolve => setImmediate(resolve));
   return {
-    get, state, timers, timeouts, requests,
+    get, state, timers, timeouts, requests, document, advance(ms){clock+=ms;},
     failState(fail = true) { stateFails = fail; },
     delayNextState() { delayedState = true; },
     resolveState() { stateResolve(); },
+    delayQuota() {holdQuota=true;},
+    failOldQuota() {rejectQuota(Error('late'));},
+    completeLoginStatus() {statusResolve({ok:true,json:async()=>({status:'completed'})});},
     delayLoginStatus() { delayedStatus = true; },
     resolveLoginStatus() { statusResolve({ ok: true, json: async () => ({ status: 'cancelled' }) }); },
     resolveLogin(id = 'login-fixture') {
@@ -572,7 +581,7 @@ test('three tabs default to configuration, switch cleanly, dirty badge tracks dr
   assert.equal(page.get('tab-logs').attributes.tabindex, '-1');
   assert.equal(page.get('dirty-badge').hidden, true);
   assert.equal(page.get('takeover-indicator').hidden, false);
-  assert.match(page.get('takeover-text').textContent, /Gemini 接管会话中/);
+  assert.match(page.get('takeover-text').textContent, /接管已开启/);
 
   page.get('tab-session').onclick();
   assert.equal(page.get('panel-session').hidden, false);
@@ -643,7 +652,7 @@ test('enabling toggle without saved config enters pending state and saves+enable
   assert.ok(routes.includes('/api/select'));
   assert.ok(page.requests.some(r => r.route === '/api/mode' && r.body.enabled === true));
   assert.equal(page.get('takeover-indicator').hidden, false);
-  assert.match(page.get('takeover-text').textContent, /Gemini 接管会话中/);
+  assert.match(page.get('takeover-text').textContent, /接管已开启/);
 });
 
 test('inline account quota fetches ready accounts once initially and refreshes per-card manually without switching execution account', async () => {
@@ -678,6 +687,11 @@ test('inline account quota fetches ready accounts once initially and refreshes p
     ['修改备注', '刷新额度', '重新授权', '移除账号'],
   ]);
 
+  for (const row of actionRows) {
+    assert.deepEqual(row.children.map(el => el.className), [
+      'account-note-btn', 'quota-refresh-btn', 'account-reauth-btn', 'account-remove-btn',
+    ]);
+  }
   // Clicking the second account's manual refresh button refreshes only that account and leaves binding intact
   const refreshButtons = findAll(page.get('accounts-list'), el => el.className === 'quota-refresh-btn');
   assert.equal(refreshButtons.length, 2);
@@ -780,4 +794,168 @@ test('other conversations have an independent non-actionable reminder that clear
     assert.equal(p.get('other-failures').hidden,true);
     assert.equal(p.get('other-failures').textContent,'');
   }
+});
+
+test('unconfirmed takeover offers explicit route renewal only when idle',async()=>{
+  const p=await panel({host:{status:'idle',canSwitch:true,route:'unconfirmed'}});
+  assert.match(p.get('takeover-text').textContent,/待确认/);
+  assert.equal(p.get('renew-route').hidden,false);
+  await p.get('renew-route').onclick();
+  assert.ok(p.requests.some(x=>x.route==='/api/mode' && x.body.renew && x.body.enabled));
+  assert.ok(!p.requests.some(x=>x.route==='/api/retry'));
+});
+
+test('unavailable account and busy host disable manual route renewal',async()=>{
+  for (const state of [{binding:null,defaultBinding:null},{host:{status:'busy',canSwitch:false,route:'stale'}}]){
+    const p=await panel(state);
+    assert.equal(p.get('renew-route').disabled,true);
+    await p.get('renew-route').onclick();
+    assert.ok(!p.requests.some(x=>x.body?.renew));
+  }
+});
+
+test('route evidence never presents a stale green state after polling fails',async()=>{
+  const p=await panel({host:{status:'idle',canSwitch:true,route:'observed'}});
+  assert.match(p.get('takeover-text').textContent,/近期收到宿主请求/);
+  p.failState();
+  const poll=[...p.timers.values()].find(t=>t.delay===3000);
+  await poll.callback();
+  assert.match(p.get('takeover-text').textContent,/待确认/);
+  assert.equal(p.get('renew-route').disabled,true);
+  p.failState(false);p.state.host.route='paused';
+  await poll.callback();
+  assert.match(p.get('takeover-text').textContent,/续接暂停/);
+});
+
+test('version badge checks hourly while visible and preserves a known update on failure',async()=>{
+  const html=await fs.readFile(new URL('../panel/index.html',import.meta.url),'utf8');
+  assert.match(html,/<button id="check-updates"[^>]*title="点击检测最新版本"[^>]*>[^]*?version-dot[^]*?v\d/);
+  assert.doesNotMatch(html,/>检查更新<\/button>/);
+  const p=await panel();
+  const checks=()=>p.requests.filter(r=>r.route==='/api/updates/check');
+  const badge=p.get('check-updates'),link=p.get('download-update');
+  assert.equal(checks().length,1);
+  assert.equal(badge.dataset.available,'false');
+  p.state.update={status:'available',latest:'2.0.1'};
+  const tick=[...p.timers.values()].find(t=>t.delay===15000).callback;
+  p.advance(3599999);await tick();assert.equal(checks().length,1);
+  p.advance(1);await tick();assert.equal(checks().length,2);
+  assert.equal(badge.dataset.available,'true');
+  assert.equal(link.hidden,false);
+  assert.match(link.href,/2\.0\.1\.zip$/);
+  p.state.update={status:'unavailable'};
+  await badge.onclick();assert.equal(checks().at(-1).body.force,true);
+  assert.equal(badge.dataset.available,'true');
+  p.document.hidden=true;p.advance(3600001);await tick();
+  assert.equal(checks().length,3);
+  p.state.update={status:'current',latest:'2.0.0'};
+  p.document.hidden=false;await p.document.visibilitychange();
+  assert.equal(checks().length,4);
+  assert.equal(badge.dataset.available,'false');
+  assert.equal(link.hidden,true);
+});
+
+test('account card sort pins only the saved selection; refresh, switching and unbinding keep list order scoped',async()=>{
+  const row=(label,remaining,day)=>({label,percentMeaning:'used',providerPercent:100-remaining,
+    timestampMeaning:'window_refresh',providerTimestamp:'2030-01-0'+day+'T00:00:00Z'});
+  const account=(id,tier,h,w,day)=>({id,note:id,status:'ready',subscription:{tier},quota:{
+    updatedAt:'2026-01-0'+day+'T00:00:00Z',
+    usageRows:[row('Weekly limit',w,5-day),row('Current usage',h,day)]}});
+  const accounts=[{id:'D',note:'D',status:'needs_reauth'},account('A','free',90,15,2),
+    account('B','ultra_neon',50,85,1),account('C','pro',5,10,3)];
+  const p=await panel({accounts,binding:{accountId:'C',model:'gemini-neon',thinking:1}});
+  const names=()=>findAll(p.get('accounts-list'),el=>el.className==='account-name').map(el=>el.textContent).join('');
+  const sort=p.get('account-sort');
+  const choose=key=>{sort.value=key;sort.onchange();return names();};
+  const poll=[...p.timers.values()].find(t=>t.delay===3000).callback;
+  assert.equal(names(),'CDAB');
+  const direction=p.get('account-order');
+  assert.equal(direction.disabled,true);
+  direction.onclick();assert.equal(names(),'CDAB');
+  for(const [key,ascending,descending] of [
+    ['5h','CBAD','CABD'],['7d','CABD','CBAD'],['reset5h','CBAD','CABD'],
+    ['reset7d','CABD','CBAD'],['collected','CBAD','CABD'],
+  ]){
+    assert.equal(choose(key),ascending);
+    assert.equal(direction.disabled,false);
+    assert.equal(direction.dataset.order,'asc');
+    direction.onclick();assert.equal(names(),descending);
+    assert.equal(direction.dataset.order,'desc');
+    direction.onclick();assert.equal(names(),ascending);
+  }
+  direction.onclick();
+  p.state.binding.accountId='A';await poll();
+  assert.equal(names(),'ACBD');
+  p.state.binding=null;await poll();
+  assert.equal(names(),'CABD');
+  assert.equal(choose('5h'),'ABCD');
+  p.state.accounts[2].quota.usageRows[1].providerPercent=0;
+  await poll();assert.equal(names(),'BACD');
+  assert.equal(choose('default'),'DABC');
+  assert.equal(direction.disabled,true);
+  direction.onclick();assert.equal(names(),'DABC');
+  assert.equal(direction.dataset.order,'asc');
+  assert.equal(p.state.accounts.map(a=>a.id).join(''),'DABC');
+  assert.ok(!p.requests.some(r=>r.route==='/api/select'||r.route==='/api/mode'));
+});
+
+test('remove dialog defaults to cancel and submits only the confirmed account once', async () => {
+  const p = await panel();
+  const dialog = p.get('remove-dialog');
+  const confirm = p.get('confirm-remove');
+  const remove = () => findAll(p.get('accounts-list'), el => el.className === 'account-remove-btn');
+  const requests = () => p.requests.filter(item => item.route === '/api/account/remove');
+  remove()[0].onclick();
+  assert.equal(dialog.open, true);
+  assert.equal(p.get('cancel-remove').focused, true);
+  assert.match(p.get('remove-account-label').textContent, /fixture-a@example.invalid/);
+  assert.equal(p.get('remove-current').hidden, false);
+  assert.equal(requests().length, 0);
+  p.get('cancel-remove').onclick();
+  assert.equal(dialog.open, false);
+  await confirm.onclick();
+  assert.equal(requests().length, 0);
+  remove()[1].onclick();
+  assert.equal(p.get('remove-current').hidden, true);
+  assert.match(p.get('remove-account-label').textContent, /fixture-b@example.invalid/);
+  await Promise.all([confirm.onclick(), confirm.onclick()]);
+  assert.deepEqual(requests().map(r => r.body.accountId), ['account-fixture-b']);
+  assert.equal(dialog.open, false);
+});
+
+test('remove defaults to keeping mappings, warns on opt-out and resets each time',async()=>{
+  const p=await panel();
+  const open=()=>findAll(p.get('accounts-list'),el=>el.className==='account-remove-btn')[1].onclick();
+  const keep=p.get('keep-mappings');
+  open();
+  assert.equal(keep.checked,true);
+  assert.match(p.get('remove-cost').textContent,/增量追平/);
+  keep.checked=false;keep.onchange();
+  assert.match(p.get('remove-cost').textContent,/全量同步/);
+  p.get('cancel-remove').onclick();
+  open();
+  assert.equal(keep.checked,true);
+  await p.get('confirm-remove').onclick();
+  open();
+  keep.checked=false;keep.onchange();
+  await p.get('confirm-remove').onclick();
+  assert.deepEqual(p.requests.filter(r=>r.route==='/api/account/remove').map(r=>r.body.keepMappings),[true,false]);
+});
+
+test('re-added card refreshes independently of a previous authorization in flight',async()=>{
+  const p=await panel();
+  const find=cls=>findAll(p.get('accounts-list'),el=>el.className===cls)[0];
+  p.delayQuota();
+  const old=find('quota-refresh-btn').onclick();
+  find('account-remove-btn').onclick();
+  await p.get('confirm-remove').onclick();
+  p.get('add-account').onclick();
+  const pending=p.get('login-form').onsubmit({preventDefault(){}});
+  p.resolveLogin(); await pending;
+  p.delayLoginStatus();
+  const complete=[...p.timers.values()].find(timer=>timer.delay===1800).callback();
+  p.completeLoginStatus();await complete;
+  p.failOldQuota();await old;
+  assert.equal(p.requests.filter(r=>r.route==='/api/account/quota').length,3);
+  assert.equal(p.get('notice').dataset.tone,'info');
 });

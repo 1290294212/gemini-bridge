@@ -107,8 +107,9 @@ information while addressing an observed unfinished native-turn behavior. The
 upstream cause is unknown. Native tools remain disabled, and actual model
 completion plus actual wire termination are still required.
 
-The trusted output protocol requests one exact fenced JSON assistant message to
-preserve source-code characters from provider display/math transformations.
-`decodeAssistant` removes only this precise framing or accepts legacy bare JSON,
-then uses the existing bounded JSON and offered-tool schema validators. It does
-not search prose, repair malformed escapes, or execute provider tools.
+Preview integration: openai-contract.mjs uses a host-specific text instruction.
+native-provider.mjs and tool-protocol.mjs leave example tool fences inert
+when the adapter owns decoding and native actions are disabled. FINAL is
+inert text. Compact calls and legacy messages pass bounded JSON parsing,
+tool policy and argument validation. The changes are reproduced by
+scripts/vendor.mjs with scripts/runtime-overrides.json.

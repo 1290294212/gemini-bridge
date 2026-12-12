@@ -6,6 +6,8 @@ import { isBuiltin } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 const destination = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../vendor');
+// Local integration changes shipped in v1.4.8 (callback page, identity and wire metrics).
+const overrides = JSON.parse(fs.readFileSync(new URL('./runtime-overrides.json', import.meta.url), 'utf8'));
 const revisions = {
   'gemini-app2api': '36523fe7407cee1ae14b83780fa68f7e01081e96',
   'antigravity-add-model': 'c59435e8f7c72eb7c2672f12f773005bdc514b96',
@@ -96,6 +98,21 @@ for (const [index, name] of ['gemini-app2api', 'antigravity-add-model'].entries(
         .replace("  const bad = (reason = 'invalid_syntax')", "  let pos = 0, nodes = 0;\n  const bad = (reason = 'invalid_syntax')")
         .replace('    error.toolProtocolReason = reason;', '    error.toolProtocolReason = reason;\n    error.jsonCursor = pos;');
     }
+    if (name === 'gemini-app2api' && file === 'src/openai-contract.mjs') {
+      content = content.replace('export const CANONICAL_BUILT =', "export const BRIDGE_TEXT = Symbol('bridgeText');\nexport const CANONICAL_BUILT =")
+        .replace('  if (payload[RESPONSE_TOOL_IDENTITIES])', '  if (payload[BRIDGE_TEXT] === true) body[BRIDGE_TEXT] = true;\n  if (payload[RESPONSE_TOOL_IDENTITIES])')
+        .replace('      : buildToolInstruction(body.tools,', "      : body[BRIDGE_TEXT] && !policy.enabled ? 'Follow the host response format. Only the host may execute requested actions. Never invoke provider tools or fabricate results.'\n      : buildToolInstruction(body.tools,");
+    }
+    // In the preview adapter only the Bridge decoder may request host calls.
+    if (name === 'gemini-app2api' && file === 'src/native-provider.mjs') {
+      content = content.replaceAll('createToolCallSplitter({ policy })',
+        'createToolCallSplitter({ policy, inertTools: context.bridgeText === true && !policy.enabled })');
+    }
+    if (name === 'gemini-app2api' && file === 'src/tool-protocol.mjs') {
+      content = content.replace('function createToolCallSplitter({ newId', 'function createToolCallSplitter({ inertTools = false, newId')
+        .replace('if (allowToolFence &&', 'if (!inertTools && allowToolFence &&')
+        .replace('const label = info.trim();', "const label = inertTools ? '' : info.trim();");
+    }
     if (name === 'antigravity-add-model') {
       content = content.replace('require("electron-log")', 'require("../../electron-log.cjs")');
       if (file === 'dist/proxy/translators/openai.js') {
@@ -111,6 +128,12 @@ for (const [index, name] of ['gemini-app2api', 'antigravity-add-model'].entries(
           '    const dsml = parseDSMLToolCalls(text);',
           '    const dsml = preserveToolCalls ? null : parseDSMLToolCalls(text);',
         );
+      }
+    }
+    if (name === 'gemini-app2api') {
+      for (const [before, after] of overrides[file] ?? []) {
+        if (content.split(before).length !== 2) throw Error('Integration mismatch: ' + file);
+        content = content.replace(before, () => after);
       }
     }
     fs.mkdirSync(path.dirname(path.join(target, file)), { recursive: true });

@@ -1,0 +1,7 @@
+{
+  "gemini-bridge-route": {
+    "PreInvocation": [
+      { "type": "command", "command": "node ./src/pre-invocation.mjs", "timeout": 20 }
+    ]
+  }
+}

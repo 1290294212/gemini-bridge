@@ -557,3 +557,94 @@ test('quota expiry after 180 seconds and transient subscription failures preserv
   assert.equal(next.subscription.membershipStatus, 'unknown');
   assertNoSecrets(next);
 });
+
+test('detached identity survives restart, requires verified subject and restores no local authorization', async t => {
+  const h = await fixture(t);
+  const first = await h.accounts.importCredential(tokens(), { note: 'private-alias' });
+  await h.accounts.remove(first.id, { keepMappings: true });
+  assert.deepEqual(await h.accounts.list(), []);
+  await assert.rejects(h.accounts.getAccessToken(first.id), { code:'ACCOUNT_NOT_FOUND' });
+  assert.deepEqual(await fs.readdir(path.join(h.dataDir, 'accounts')), []);
+  const marker = path.join(h.dataDir, 'recovery', 'accounts', first.id+'.json');
+  const raw = await fs.readFile(marker, 'utf8');
+  assertNoSecrets(raw);
+  assert.doesNotMatch(raw, /google-subject|example.test|private-alias|tokens|usageRows/);
+  await h.accounts.close();
+  h.accounts = await createAccounts(h.deps);
+  h.users.set('B', identity('other-subject'));
+  const other = await h.accounts.importCredential(tokens('B'));
+  assert.notEqual(other.id, first.id);
+  h.users.set('INVALID', identity(undefined, { email_verified: false }));
+  await assert.rejects(h.accounts.importCredential(tokens('INVALID')), {code:'IDENTITY_NOT_VERIFIED'});
+  h.users.set(MOCK_NEW, identity(undefined, {email:'renamed@example.test'}));
+  h.loginTokens = tokens(MOCK_NEW);
+  const login = await finishLogin(h);
+  assert.equal(login.status,'completed');
+  assert.equal(login.account.id, first.id);
+  assert.equal(login.account.note, '');
+  assert.equal(await h.accounts.getAccessToken(first.id), MOCK_NEW);
+  await h.accounts.remove(first.id, {keepMappings:false});
+  await h.accounts.close();
+  h.accounts = await createAccounts(h.deps);
+  assert.notEqual((await h.accounts.importCredential(tokens())).id, first.id);
+});
+
+test('an old quota refresh cannot join or modify a re-added account', async t => {
+  const h = await fixture(t);
+  const first = await h.accounts.importCredential(tokens());
+  const gate = deferred(), entered = deferred();
+  h.usageBehavior = () => {entered.resolve(); return gate.promise;};
+  const stale = h.accounts.refreshQuota(first.id);
+  await entered.promise;
+  await h.accounts.remove(first.id, {keepMappings:true});
+  const next = await h.accounts.importCredential(tokens(MOCK_NEW));
+  assert.equal(next.id, first.id);
+  h.usageBehavior = null;
+  const fresh = await h.accounts.refreshQuota(next.id);
+  gate.resolve(h.usage);
+  await assert.rejects(stale, {code:'ACCOUNT_NOT_FOUND'});
+  assert.equal(fresh.quota.status, 'ok');
+  assert.equal(h.usageCalls, 2);
+});
+
+test('cancelled recovery preserves the identity link for the next verified login',async t=>{
+  const h=await fixture(t);
+  const a=await h.accounts.importCredential(tokens());
+  await h.accounts.remove(a.id,{keepMappings:true});
+  const pending=await h.accounts.startLogin();
+  await h.accounts.cancelLogin(pending.loginId);
+  assert.deepEqual(await h.accounts.list(),[]);
+  const completed=await finishLogin(h);
+  assert.equal(completed.account.id,a.id);
+});
+
+test('an account added on an older version reconciles the previous identity on removal',async t=>{
+  for(const keepMappings of [false,true]) {
+    const h=await fixture(t);
+    const a=await h.accounts.importCredential(tokens());
+    const oldFile=path.join(h.dataDir,'accounts',a.id+'.json');
+    const record=JSON.parse(await fs.readFile(oldFile));
+    await h.accounts.remove(a.id,{keepMappings:true});await h.accounts.close();
+    record.id='11111111-1111-4111-8111-111111111111';
+    await fs.writeFile(path.join(h.dataDir,'accounts',record.id+'.json'),JSON.stringify(record));
+    h.accounts=await createAccounts(h.deps);
+    assert.deepEqual(await h.accounts.previousIds(record.id),[a.id]);
+    await h.accounts.remove(record.id,{keepMappings});
+    const restored=await h.accounts.importCredential(tokens());
+    if(keepMappings)assert.equal(restored.id,record.id);
+    else assert.ok(![record.id,a.id].includes(restored.id));
+  }
+});
+
+test('ambiguous recovery markers never silently assign a new identity',async t=>{
+  const h=await fixture(t);
+  const a=await h.accounts.importCredential(tokens());
+  await h.accounts.remove(a.id,{keepMappings:true});
+  const marker=path.join(h.dataDir,'recovery','accounts',a.id+'.json');
+  const saved=await fs.readFile(marker);
+  await fs.writeFile(marker,'{}');
+  await assert.rejects(h.accounts.importCredential(tokens()),{code:'CREDENTIAL_STORE_FAILED'});
+  assert.deepEqual(await h.accounts.list(),[]);
+  await fs.writeFile(marker,saved);
+  assert.equal((await h.accounts.importCredential(tokens())).id,a.id);
+});

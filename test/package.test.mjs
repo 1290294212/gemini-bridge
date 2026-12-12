@@ -20,6 +20,7 @@ test('independent archives contain runtime closure and licenses, without develop
       await fs.mkdir(path.join(root, directory), { recursive: true });
     }
     const files = {
+      'hooks.json': '{}',
       'plugin.json': '{"name":"gemini-bridge-for-antigravity","displayName":"Gemini Bridge for Antigravity","version":"1.0.2","logo":"assets/gemini.svg"}',
       'src/main.mjs': 'export const ready = true;\n',
       'sidecars/bridge/sidecar.json': '{"command":"node","args":["../../src/main.mjs"]}',
@@ -44,6 +45,7 @@ test('independent archives contain runtime closure and licenses, without develop
     const names = archiveEntries(result.runtime);
     const prefix = 'gemini-bridge-for-antigravity/';
     assert.ok(names.includes(prefix + 'src/main.mjs'));
+    assert.ok(names.includes(prefix + 'hooks.json'));
     assert.ok(names.includes(prefix + 'assets/gemini.svg'));
     assert.ok(names.includes(prefix + 'vendor/upstream/LICENSE'));
     assert.ok(names.includes(prefix + 'LICENSE'));

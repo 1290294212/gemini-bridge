@@ -1,0 +1,50 @@
+{
+  "native-wire/oauth-loopback.mjs": [
+    [
+      "  const done = new Promise((resolve, reject) => { resolveDone = resolve; rejectDone = reject; });\n  // Avoid unhandled-rejection warnings if the user closes before awaiting done.\n",
+      "  const done = new Promise((resolve, reject) => { resolveDone = resolve; rejectDone = reject; });\n  function respond(res, completed, fallback) {\n    const render = dependencies.renderCallbackPage;\n    res.writeHead(completed ? 200 : 400, {\n      'Content-Type': 'text/html; charset=utf-8',\n      'X-Content-Type-Options': 'nosniff',\n      'Content-Security-Policy': \"default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'\",\n    });\n    res.end(render ? render(completed) : fallback);\n  }\n  // Avoid unhandled-rejection warnings if the user closes before awaiting done.\n"
+    ],
+    [
+      "      if (url.searchParams.has('error') || !code) {\n        used = consumed = true; res.writeHead(400); res.end('Login was not completed.');\n        clearTimeout(timer); server.close(); rejectDone(Object.assign(new Error('User login not completed'), { code: 'LOGIN_DECLINED' })); return;\n",
+      "      if (url.searchParams.has('error') || !code) {\n        used = consumed = true; respond(res, false, 'Login was not completed.');\n        clearTimeout(timer); server.close(); rejectDone(Object.assign(new Error('User login not completed'), { code: 'LOGIN_DECLINED' })); return;\n"
+    ],
+    [
+      "        if (tokenController.signal.aborted) return;\n        res.setHeader('Content-Type', 'text/html; charset=utf-8');\n        res.setHeader('Content-Security-Policy', \"default-src 'none'; script-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'\");\n        res.end('<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>Google sign-in complete</title><h1>Google sign-in completed</h1><p>Return to the application to finish the remaining setup. You can keep this tab open or close it manually.</p><p lang=\"zh-HK\">Google 登入已完成。請返回管理台查看其餘設定結果；你可以保留或手動關閉此分頁。</p></html>');\n        resolveDone(tokens);\n      } catch (error) {\n        if (!res.destroyed) { res.writeHead(400); res.end('Token exchange was rejected; no credentials were saved.'); } rejectDone(error);\n      } finally { clearTimeout(timer); server.close(); }\n",
+      "        if (tokenController.signal.aborted) return;\n        respond(res, true, '<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Google sign-in complete</title><h1>Google sign-in completed</h1><p>Return to the application to finish setup.</p></html>');\n        resolveDone(tokens);\n      } catch (error) {\n        if (!res.destroyed && !res.headersSent) respond(res, false, 'Token exchange was rejected; no credentials were saved.');\n        rejectDone(error);\n      } finally { clearTimeout(timer); server.close(); }\n"
+    ]
+  ],
+  "src/gateway/native-evidence.mjs": [
+    [
+      "    ...(downgradeReason !== null ? { downgradeReason } : {}),\n    ...(['frame_count', 'wire_bytes'].includes(value.nativeResponseLimitReason) ? { nativeResponseLimitReason: value.nativeResponseLimitReason } : {}),\n",
+      "    ...(downgradeReason !== null ? { downgradeReason } : {}),\n    ...(['mode_mismatch', 'attribution_mismatch', 'fallback', 'provider_reason', 'missing_identity'].includes(value.identityFailure)\n      ? { identityFailure: value.identityFailure } : {}),\n    ...(['gemini-neon', 'gemini-carbon', 'gemini-hydrogen', 'gemini-flash-lite', 'unknown'].includes(value.attributionModel)\n      ? { attributionModel: value.attributionModel } : {}),\n    ...(['frame_count', 'wire_bytes'].includes(value.nativeResponseLimitReason) ? { nativeResponseLimitReason: value.nativeResponseLimitReason } : {}),\n"
+    ]
+  ],
+  "src/gateway/native-transport.mjs": [
+    [
+      "  const note = (name, values) => observeNative(diagnostic, 'event', name, values);\n  note('transport_open', { mode: modeCategory, thinking: thinkingLevel, timeoutMs, bytes: requestBytes });\n  let client,\n",
+      "  const note = (name, values) => observeNative(diagnostic, 'event', name, values);\n  note('transport_open', { mode: modeCategory, thinking: thinkingLevel, timeoutMs, bytes: requestBytes,\n    promptBytes: textBytes.length });\n  let client,\n"
+    ]
+  ],
+  "src/native-provider.mjs": [
+    [
+      "    let observedFallback = null, downgradeReason = null, observedAttribution = null;\n    const attributionMatches = value => (!requiresHydrogen || HYDROGEN_ATTRIBUTION.test(value ?? '')) && (!requiresNeon || NEON_ATTRIBUTION.test(value ?? '')) && (!requiresCarbon || CARBON_ATTRIBUTION.test(value ?? ''));\n",
+      "    let observedFallback = null, downgradeReason = null, observedAttribution = null;\n    let identityFailure = null;\n    const attributionModel = () => NEON_ATTRIBUTION.test(observedAttribution ?? '') ? 'gemini-neon'\n      : HYDROGEN_ATTRIBUTION.test(observedAttribution ?? '') ? 'gemini-hydrogen'\n      : CARBON_ATTRIBUTION.test(observedAttribution ?? '') ? 'gemini-carbon'\n      : /\\bflash[\\s_-]*lite\\b/i.test(observedAttribution ?? '') ? 'gemini-flash-lite' : 'unknown';\n    const attributionMatches = value => (!requiresHydrogen || HYDROGEN_ATTRIBUTION.test(value ?? '')) && (!requiresNeon || NEON_ATTRIBUTION.test(value ?? '')) && (!requiresCarbon || CARBON_ATTRIBUTION.test(value ?? ''));\n"
+    ],
+    [
+      "            observedAttribution = info.attribution;\n            if (!attributionMatches(info.attribution)) downgrade = true;\n          }\n",
+      "            observedAttribution = info.attribution;\n            if (!attributionMatches(info.attribution)) { downgrade = true; identityFailure = 'attribution_mismatch'; }\n          }\n"
+    ],
+    [
+      "          if (!isAutoModel) {\n            if (observedMode !== null && observedMode !== 0 && observedMode !== modeCategory) downgrade = true;\n            if (info.fallback === 1 || (info.downgradeReason !== null && info.downgradeReason !== undefined && info.downgradeReason !== 0)) downgrade = true;\n          }\n",
+      "          if (!isAutoModel) {\n            if (observedMode !== null && observedMode !== 0 && observedMode !== modeCategory) {\n              downgrade = true; identityFailure = 'mode_mismatch';\n            }\n            if (info.fallback === 1) { downgrade = true; identityFailure = 'fallback'; }\n            if (info.downgradeReason !== null && info.downgradeReason !== undefined && info.downgradeReason !== 0) {\n              downgrade = true; identityFailure = 'provider_reason';\n            }\n          }\n"
+    ],
+    [
+      "        observedMode, observedThinking, fallback: observedFallback, downgradeReason,\n        nativeTextBytes: Buffer.byteLength(rawText), ...outputShape,\n",
+      "        observedMode, observedThinking, fallback: observedFallback, downgradeReason,\n        identityFailure, attributionModel: attributionModel(),\n        nativeTextBytes: Buffer.byteLength(rawText), ...outputShape,\n"
+    ],
+    [
+      "        fallback: observedFallback, downgradeReason,\n        toolProtocolReason: safe.toolProtocolReason,\n",
+      "        fallback: observedFallback, downgradeReason,\n        identityFailure, attributionModel: attributionModel(),\n        toolProtocolReason: safe.toolProtocolReason,\n"
+    ]
+  ]
+}

@@ -54,3 +54,13 @@ test('update fallback refuses redirects outside the official repository or asset
     assert.equal((await check()).status, 'unavailable');
   }
 });
+
+test('shared cache expires after one hour and preserves the 30 second manual throttle',async()=>{
+  let now=0,calls=0;
+  const check=createUpdateChecker({installed:'2.0.0',now:()=>now,fetchImpl:async()=>{
+    calls++;return {ok:true,json:async()=>release('2.1.0')};
+  }});
+  await check();now=29999;await check({force:true});assert.equal(calls,1);
+  now=3599999;await check();assert.equal(calls,1);
+  now=3600000;await check();assert.equal(calls,2);
+});

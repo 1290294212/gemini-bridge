@@ -4,7 +4,7 @@ const repository = '1290294212/gemini-bridge-for-antigravity';
 const releases = `https://github.com/${repository}/releases`;
 const endpoint = `https://api.github.com/repos/${repository}/releases/latest`;
 const stable = /^(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/;
-const sixHours = 6 * 60 * 60 * 1000;
+const checkInterval = 60 * 60 * 1000;
 const redirects = new Set([301, 302, 303, 307, 308]);
 
 function releaseDetails(tag) {
@@ -42,7 +42,7 @@ export function createUpdateChecker({ fetchImpl = fetch, now = Date.now, install
   let cached, checkedAt = -Infinity, pending;
   return async function checkUpdates({ force = false } = {}) {
     if (pending) return pending;
-    if (cached && now() - checkedAt < (force === true || cached.status === 'unavailable' ? 30_000 : sixHours)) return cached;
+    if (cached && now() - checkedAt < (force === true || cached.status === 'unavailable' ? 30_000 : checkInterval)) return cached;
     pending = (async () => {
       try {
         const response = await fetchImpl(endpoint, {
@@ -65,6 +65,7 @@ export function createUpdateChecker({ fetchImpl = fetch, now = Date.now, install
         cached = { status: 'unavailable', installed };
       }
       checkedAt = now();
+      if (cached.status !== 'unavailable') cached.nextCheckAt = checkedAt + checkInterval;
       return cached;
     })();
     try { return await pending; } finally { pending = undefined; }

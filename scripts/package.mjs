@@ -8,9 +8,9 @@ import { fileURLToPath } from 'node:url';
 
 const defaultRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const distributionName = 'gemini-bridge-for-antigravity';
-const runtimeRoots = ['plugin.json', 'sidecars', 'src', 'vendor', 'panel', 'assets', 'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md'];
+const runtimeRoots = ['plugin.json', 'hooks.json', 'sidecars', 'src', 'vendor', 'panel', 'assets', 'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md'];
 const installers = ['install.command', 'install.sh', 'install.cmd', 'scripts/install.mjs'];
-const sourceExtras = ['test', 'scripts/package.mjs', 'scripts/vendor.mjs', 'package.json',
+const sourceExtras = ['test', 'scripts/package.mjs', 'scripts/vendor.mjs', 'scripts/runtime-overrides.json', 'package.json',
   '.gitignore', '.gitattributes', 'CHANGELOG.md', 'docs/VALIDATION.md', 'docs/STYLE_HANDOFF.md'];
 const sensitive = /(?:\b(?:ya29\.[A-Za-z0-9_-]{20,}|1\/\/[0-9A-Za-z_-]{30,})|\b(?:access_token|refresh_token|accessToken|refreshToken)\s*[:=]\s*['"][A-Za-z0-9_-]{8,}['"]|\/Users\/[^/\s"']+\/(?:Documents\/Codex|\.gemini\/)|\/var\/folders\/)/;
 

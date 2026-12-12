@@ -1300,3 +1300,345 @@ test('successful replies stay with their conversation and clear only its reminde
   assert.equal((await f.host.state({conversationId:C2})).lastReply,null);
   assert.equal((await f.host.state()).lastReply,null);
 });
+
+test('route renewal uses idle checks and fresh traffic, never sends a model request',async t=>{
+  let time=1000,tick;
+  const f=await fixture(t,{host:{now:()=>time, scheduleRouteCheck:fn=>{tick=fn;return ()=>{};},
+    fetchImpl:async()=>new Response('{}')}});
+  await f.select();
+  const state=async()=> (await f.host.state()).host.route;
+  await f.host.mode({enabled:true});
+  assert.equal(await state(),'pending');
+  await f.post({},'fetchAvailableModels');
+  assert.equal(await state(),'observed');
+  time+=121000;
+  f.list[0].notFullyIdle=true;
+  await tick();
+  assert.equal(f.routes.length,2);
+  assert.equal(await state(),'stale');
+  f.list[0].notFullyIdle=false;
+  await tick();
+  assert.equal(f.routes.length,3);
+  assert.equal(f.routes[2],f.host.proxyUrl);
+  assert.equal(await state(),'pending');
+  time+=31000;await tick();await tick();
+  assert.equal(await state(),'unconfirmed');
+  assert.equal(f.routes.length,3);
+  await f.host.mode({enabled:true,renew:true});
+  await f.post({},'loadCodeAssist');
+  assert.equal(await state(),'observed');
+  time+=121000;
+  f.rpc.setEndpoint=async url=>{f.routes.push(url);throw Error('RPC');};
+  await tick();await tick();
+  assert.equal(await state(),'failed');
+  assert.equal(f.routes.length,5);
+  f.rpc.setEndpoint=async url=>f.routes.push(url);
+  await f.host.mode({enabled:false});
+  await tick();
+  assert.equal(await state(),'off');
+  assert.equal(f.routes.at(-1),nativeUrl);
+  assert.equal(f.calls.length,0);
+  assert.deepEqual(f.cancelCalls,[]);
+});
+
+test('late traffic is visible but never silently resumes a paused route monitor', async t=>{
+  let time=0,tick;
+  const f=await fixture(t,{host:{now:()=>time,scheduleRouteCheck:fn=>{tick=fn;return ()=>{};}}});
+  await f.select(); await f.host.mode({enabled:true});
+  time=31000;
+  assert.equal((await f.host.state()).host.route,'unconfirmed');
+  assert.equal((await f.post(f.envelope(C1))).status,200);
+  const {host}=await f.host.state();
+  assert.equal(host.route,'paused');
+  assert.equal(host.routeLastSeen,31000);
+  time+=130000;await tick();
+  assert.equal(f.routes.length,2);
+  assert.equal((await f.host.state()).host.route,'unconfirmed');
+  await f.host.mode({enabled:true,renew:true});
+  assert.equal((await f.host.state()).host.route,'pending');
+});
+
+test('automatic and manual renewal reject missing accounts and leave the original route untouched', async t=>{
+  let time=0,tick;
+  const f=await fixture(t,{host:{now:()=>time,scheduleRouteCheck:fn=>{tick=fn;return ()=>{};}}});
+  await f.select();await f.host.mode({enabled:true});
+  await f.post(f.envelope(C1));
+  await f.host.remove({accountId:A});
+  time=130000;await tick();
+  assert.equal(f.routes.length,2);
+  await assert.rejects(f.host.mode({enabled:true,renew:true}),{code:'BINDING_REQUIRED'});
+  assert.equal(f.routes.length,2);
+});
+
+test('route monitor skips in-flight work, stops on close, and cannot reactivate when off',async t=>{
+  let tick, time=0, finish, entered, stopped=false;
+  const ready=new Promise(resolve=>entered=resolve);
+  const f=await fixture(t,{host:{now:()=>time,scheduleRouteCheck:fn=>{tick=fn;return ()=>{stopped=true;};}},
+    gemini:{async generate(){entered();await new Promise(resolve=>finish=resolve);
+      return {model,response:{candidates:[{content:{parts:[{text:'done'}]}}]}};}}});
+  await f.select();await f.host.mode({enabled:true});
+  const turn=f.post(f.envelope(C1));await ready;time=130000;
+  await tick();assert.equal(f.routes.length,2);
+  await assert.rejects(f.host.mode({enabled:true,renew:true}),{code:'HOST_BUSY'});
+  finish();assert.equal((await turn).status,200);
+  await f.host.mode({enabled:false});
+  await assert.rejects(f.host.mode({enabled:true,renew:true}),{code:'MODE_DISABLED'});
+  await f.host.close();await tick();assert.equal(stopped,true);
+  assert.equal(f.routes.at(-1),nativeUrl);
+});
+
+test('traffic during the idle check suppresses a redundant switch and concurrent timers coalesce',async t=>{
+  let time=0,tick,release,entered,checks=0;
+  const ready=new Promise(r=>entered=r);
+  const f=await fixture(t,{host:{now:()=>time,scheduleRouteCheck:fn=>{tick=fn;return ()=>{};},fetchImpl:async()=>new Response('{}')}});
+  await f.select();await f.host.mode({enabled:true});await f.post({},'loadCodeAssist');
+  f.rpc.list=async()=>{checks++;entered();await new Promise(r=>release=r);return f.list;};
+  time=130000;
+  const first=tick();await ready;await tick();
+  const meta=await f.post({},'fetchAvailableModels');assert.equal(meta.status,200);
+  release();await first;
+  assert.equal(checks,1);
+  assert.equal(f.routes.length,2);
+  assert.equal(f.calls.length,0);
+});
+
+test('a concurrent close during idle validation never re-enables a retiring proxy',async t=>{
+  let tick,time=0,entered,release;
+  const ready=new Promise(resolve=>entered=resolve);
+  const f=await fixture(t,{host:{now:()=>time,scheduleRouteCheck:fn=>{tick=fn;return ()=>{};}}});
+  await f.select();await f.host.mode({enabled:true});
+  await f.post(f.envelope(C1));time+=130000;
+  f.rpc.list=async()=>{entered();await new Promise(r=>release=r);return f.list;};
+  const renewal=tick();await ready;
+  const closing=f.host.close();release();await renewal;await closing;
+  assert.deepEqual(f.routes,[nativeUrl,f.host.proxyUrl,nativeUrl]);
+});
+
+test('unavailable host status stops background reconnect and does not trigger chat, retries or mapping resets',async t=>{
+  let time=0,tick,clears=0;
+  const f=await fixture(t,{gemini:{clearContinuations(){clears++;}},host:{
+    now:()=>time,scheduleRouteCheck:fn=>{tick=fn;return ()=>{};},fetchImpl:async()=>new Response('{}')}});
+  await f.select();await f.host.mode({enabled:true});await f.post({},'fetchAvailableModels');
+  time=130000;f.statuses.set(C2,0);
+  await tick();f.statuses.set(C2,1);await tick();
+  assert.equal((await f.host.state()).host.route,'failed');
+  assert.equal(f.routes.length,2);
+  assert.equal(clears,0);
+  assert.equal(f.calls.length,0);
+});
+
+test('preflight waits for actual local traffic, skips native mode and never sends a prompt',async t=>{
+  const f=await fixture(t,{host:{fetchImpl:async()=>new Response('{}')}});
+  const start=()=>f.host.preflight({conversationId:C1,invocationNum:0});
+  assert.equal(await start(),true);
+  await f.select();await f.host.mode({enabled:true});
+  f.list[0].status=2;
+  f.rpc.setEndpoint=async url=>{
+    f.routes.push(url);
+    if(url===f.host.proxyUrl)setTimeout(()=>f.post({},'loadCodeAssist'),15);
+  };
+  assert.equal(await start(),true);
+  assert.equal(f.routes.length,3);
+  assert.equal(await f.host.preflight({conversationId:C1,invocationNum:1}),true);
+  assert.equal(f.routes.length,3);
+  f.list[1].status=2;
+  assert.equal(await start(),false);
+  assert.equal(f.routes.length,3);
+  assert.equal(f.calls.length,0);
+  assert.equal(f.cancelCalls.length,0);
+});
+
+test('preflight cannot run a late route write after its caller leaves', async t=>{
+  const f=await fixture(t);
+  await f.select();await f.host.mode({enabled:true});
+  let live=true;
+  let statusReads=0; f.rpc.getStatus=async()=>{statusReads++;return 1;};
+  f.rpc.list=async()=>{live=false;return f.list;};
+  assert.equal(await f.host.preflight({conversationId:C1,invocationNum:0,live:()=>live}),false);
+  assert.equal(statusReads,0);
+  assert.equal(f.routes.length,2);
+});
+test('a preflight setter error pauses further automatic changes until manual renewal',async t=>{
+  let tick,time=100;
+  const f=await fixture(t,{host:{now:()=>time,scheduleRouteCheck:fn=>{tick=fn;return ()=>{};}}});
+  await f.select();await f.host.mode({enabled:true});
+  const start=()=>f.host.preflight({conversationId:C1,invocationNum:0});
+  const old=f.rpc.setEndpoint;
+  f.rpc.setEndpoint=async()=>{throw Error('private endpoint');};
+  await assert.rejects(start(),{code:'HOST_RPC_FAILED'});
+  f.rpc.setEndpoint=old;
+  time+=150000;
+  await tick();assert.equal(await start(),false);
+  assert.equal(f.routes.length,2);
+  await f.host.mode({enabled:true,renew:true});
+  assert.equal(f.routes.length,3);
+});
+
+test('stale tool preflight waits for fresh traffic, skips other busy sessions and never replays work',async t=>{
+  let time=0;
+  const f=await fixture(t,{host:{now:()=>time,fetchImpl:async()=>new Response('{}')}});
+  await f.select();await f.host.mode({enabled:true});
+  await f.post({},'loadCodeAssist');
+  f.rpc.setEndpoint=async url=>{f.routes.push(url);if(url===f.host.proxyUrl)setTimeout(()=>f.post({},'loadCodeAssist'),10);};
+  const check=invocationNum=>f.host.preflight({conversationId:C1,invocationNum});
+  f.statuses.set(C2,2);
+  assert.equal(await check(0),false);
+  f.list[0].status=2;
+  f.statuses.set(C1,2);
+  time=119999;
+  assert.equal(await check(1),true);
+  time=120000;
+  assert.equal(await check(1),false);
+  assert.equal(f.routes.length,2);
+  f.statuses.set(C2,1);
+  assert.equal(await check(1),true);
+  assert.equal(f.routes.length,3);
+  time=140000;
+  assert.equal(await check(2),true);
+  assert.equal(f.routes.length,3);
+  assert.equal(f.calls.length,0);
+  assert.equal(f.cancelCalls.length,0);
+});
+
+test('failed mode persistence cannot leave enabled takeover with a disabled hook',async t=>{
+  const f=await fixture(t);
+  await f.select();
+  const file=path.join(f.dataDir,'host-state.json');
+  await fs.rename(file,file+'.old');await fs.mkdir(file);
+  try{
+    await assert.rejects(f.host.mode({enabled:true}),{code:'HOST_STORAGE_FAILED'});
+    assert.equal((await f.host.state()).enabled,false);
+    assert.equal(f.routes.at(-1),nativeUrl);
+  } finally {await fs.rmdir(file);await fs.rename(file+'.old',file);}
+});
+
+test('retained mappings survive removal, discard queued full resets and isolate other accounts', async t => {
+  const m = mappingFixture();
+  m.seed(); m.seed(m.query(C2), 'remote-two'); m.seed(m.query(C1,B), 'remote-b');
+  m.store.markInitialization({...m.query(),geminiConversationId:'remote-one'});
+  m.store.block(m.query(C2), 'request_failed');
+  const before=m.store.getMapping(m.query());
+  const f=await fixture(t,{gemini:{...m.gemini,detachAccount:id=>m.store.detachAccount(id)}});
+  await f.select();
+  await assert.rejects(f.host.remove({accountId:A,keepMappings:'false'}),{code:'INVALID_REQUEST'});
+  await f.host.remove({accountId:A,keepMappings:true});
+  const state=await f.host.state({conversationId:C1});
+  assert.equal(state.binding,null);
+  assert.equal(state.mapping,null);
+  await assert.rejects(f.select(), {code:'ACCOUNT_NOT_FOUND'});
+  const after=m.store.getMapping(m.query());
+  assert.equal(after.syncedMessageCount,before.syncedMessageCount);
+  assert.equal(after.geminiConversationId,'remote-one');
+  assert.equal(after.initializePending,undefined);
+  assert.equal(after.catchUpPending,true);
+  assert.equal(m.store.getMapping(m.query(C2)).blockedReason,'request_failed');
+  assert.equal(m.store.getMapping(m.query(C1,B)).catchUpPending,undefined);
+});
+
+test('failed checkpoint flush leaves account, selection and pending operation untouched',async t=>{
+  const m=mappingFixture();
+  m.seed();
+  m.store.markInitialization({...m.query(),geminiConversationId:'remote-one'});
+  const before=m.store.getMapping(m.query());
+  let fail=true;
+  const f=await fixture(t,{gemini:{...m.gemini,detachAccount:id=>m.store.detachAccount(id),
+    async flushContinuations(){ if(fail)throw Error('fixture disk failure'); }}});
+  await f.select();
+  await assert.rejects(f.host.remove({accountId:A,keepMappings:true}),/fixture disk failure/);
+  fail=false;
+  assert.deepEqual(m.store.getMapping(m.query()),before);
+  assert.equal((await f.host.state()).binding.accountId,A);
+  assert.equal((await f.accounts.list()).length,2);
+});
+
+test('a failed local removal restores the prior binding and both sessions on disk', async t => {
+  const m=mappingFixture();
+  m.seed(); m.seed(m.query(C2),'another-remote');
+  const before=m.store.exportState();
+  let disk=before;
+  const f=await fixture(t,{accounts:{async remove(){throw Error('cannot remove');}},
+    gemini:{...m.gemini,detachAccount:(...args)=>m.store.detachAccount(...args),
+      async flushContinuations(){disk=m.store.exportState();}}});
+  await f.select();
+  for (const keepMappings of [true,false]) {
+    await assert.rejects(f.host.remove({accountId:A,keepMappings}),/cannot remove/);
+    assert.deepEqual(disk,before);
+    const saved=JSON.parse(await fs.readFile(path.join(f.dataDir,'host-state.json'),'utf8'));
+    assert.equal(saved.defaultBinding.accountId,A);
+    assert.equal((await f.host.state({conversationId:C1})).mapping.geminiConversationId,'remote-one');
+  }
+});
+
+test('retiring an earlier verified identity merges missing sessions only and purges all on opt-out',async t=>{
+  for (const keepMappings of [true,false]) {
+    const m=mappingFixture(), old='eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+    m.seed(m.query(C1,old),'old-overlap');m.seed(m.query(C2,old),'old-only');m.seed();
+    const f=await fixture(t,{accounts:{previousIds:async()=>[old]},
+      gemini:{...m.gemini,detachAccount:(...args)=>m.store.detachAccount(...args)}});
+    await f.host.remove({accountId:A,keepMappings});
+    assert.equal(m.store.getMapping(m.query(C1,old)).geminiConversationId,null);
+    assert.equal(m.store.getMapping(m.query(C2,old)).geminiConversationId,null);
+    assert.equal(m.store.getMapping(m.query()).geminiConversationId,keepMappings?'remote-one':null);
+    assert.equal(m.store.getMapping(m.query(C2)).geminiConversationId,keepMappings?'old-only':null);
+  }
+});
+
+test('tool preflight joins a pending check; a disconnected check never releases a generation', async t => {
+  const f = await fixture(t,{host:{fetchImpl:async()=>new Response('{}')}});
+  await f.select();await f.host.mode({enabled:true});
+  const check = (live) => f.host.preflight({conversationId:C1,invocationNum:1,live});
+  const pending = check();
+  await f.post({},'loadCodeAssist');
+  assert.equal(await pending,true);
+  assert.equal(f.routes.length,2);
+  await f.host.mode({enabled:true,renew:true});
+  assert.equal(await check(()=>false),false);
+  assert.equal(f.calls.length,0);
+});
+
+test('Windows per-run IPC details are private and disappear from host state on disable',async t=>{
+  const {newPipe}=await import('../src/route-gate.mjs');
+  const routePipe=newPipe();
+  const f=await fixture(t,{host:{routePipe}});
+  const read=async()=>JSON.parse(await fs.readFile(path.join(f.dataDir,'host-state.json'),'utf8'));
+  assert.equal((await read()).routePipe,undefined);
+  await f.select();
+  const enabled=await f.host.mode({enabled:true});
+  assert.deepEqual((await read()).routePipe,routePipe);
+  assert.equal(JSON.stringify(enabled).includes(routePipe.key),false);
+  assert.equal(JSON.stringify(await f.host.state({conversationId:C1})).includes(routePipe.id),false);
+  await f.host.mode({enabled:false});
+  assert.equal((await read()).routePipe,undefined);
+});
+
+test('stale continuation does not proceed when new traffic never arrives',async t=>{
+  let time=0,live=true;
+  const f=await fixture(t,{host:{now:()=>time,fetchImpl:async()=>new Response('{}')}});
+  await f.select();await f.host.mode({enabled:true});await f.post({},'loadCodeAssist');
+  time=140000;
+  f.rpc.setEndpoint=async url=>{f.routes.push(url);live=false;};
+  assert.equal(await f.host.preflight({conversationId:C1,invocationNum:1,live:()=>live}),false);
+  assert.equal((await f.host.state()).host.route,'failed');
+  assert.equal(await f.host.preflight({conversationId:C1,invocationNum:2}),false);
+  assert.equal(f.routes.length,3);
+  assert.equal(f.calls.length,0);
+});
+
+test('a departing tool waiter does not invalidate an independent renewal or its observed traffic', async t=>{
+  for (const observed of [false,true]) {
+    let live=true,entered;
+    const f=await fixture(t,{host:{fetchImpl:async()=>{
+      live=false;
+      return new Response('{}');
+    }}});
+    await f.select();await f.host.mode({enabled:true});
+    const waiting=new Promise(resolve=>{entered=resolve;});
+    const result=f.host.preflight({conversationId:C1,invocationNum:1,live:()=>{entered();return live;}});
+    await waiting;
+    if(observed)await f.post({},'loadCodeAssist');
+    live=false;
+    assert.equal(await result,false);
+    assert.equal((await f.host.state()).host.route,observed?'observed':'pending');
+    assert.equal(f.routes.length,2);
+  }
+});

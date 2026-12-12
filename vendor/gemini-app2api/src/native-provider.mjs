@@ -439,7 +439,7 @@ export class NativeDirectProvider {
       [RESPONSE_TOOL_IDENTITIES]: body[RESPONSE_TOOL_IDENTITIES],
       requestedThinkingLevel: body.thinking_level, ignoredTokenParameters: ['max_tokens', 'max_completion_tokens'].filter(key => body[key] !== undefined),
       ...((body.reasoning_effort ?? body.reasoning?.effort) === undefined ? {} : { requestedReasoningEffort: body.reasoning_effort ?? body.reasoning?.effort }) };
-    let liveSplitter = incremental ? createToolCallSplitter({ policy }) : null, liveItems = [], liveContent = '', livePreCallContent = '', liveCalls = [], publishedContent = '', publishedCalls = 0, liveSyncedLength = 0, liveToolError = null, liveToolErrorTailStart = 0, liveToolErrorDeadline = null, validatedIdleOutput = null, readExit = 'none', sinkFailed = false;
+    let liveSplitter = incremental ? createToolCallSplitter({ policy, inertTools: context.bridgeText === true && !policy.enabled }) : null, liveItems = [], liveContent = '', livePreCallContent = '', liveCalls = [], publishedContent = '', publishedCalls = 0, liveSyncedLength = 0, liveToolError = null, liveToolErrorTailStart = 0, liveToolErrorDeadline = null, validatedIdleOutput = null, readExit = 'none', sinkFailed = false;
     const deliver = async event => {
       try { await onDelta(event); }
       catch (error) { sinkFailed = true; throw error; }
@@ -479,14 +479,14 @@ export class NativeDirectProvider {
     // A recoverable TOOL_ERRORS failure in an unpublished tail is deferred so a subsequent
     // same-id revision can still repair the draft without leaking old held calls.
     const tryRebaseLive = nextText => {
-      let splitter = createToolCallSplitter({ policy });
+      let splitter = createToolCallSplitter({ policy, inertTools: context.bridgeText === true && !policy.enabled });
       let items;
       let rebaseToolError = null;
       try {
         items = splitter.push(nextText);
       } catch (splitError) {
         if (!TOOL_ERRORS.has(splitError?.code)) return false;
-        const replay = createToolCallSplitter({ policy });
+        const replay = createToolCallSplitter({ policy, inertTools: context.bridgeText === true && !policy.enabled });
         items = [];
         for (let pos = 0; pos < nextText.length;) {
           const nl = nextText.indexOf('\n', pos);
@@ -632,7 +632,7 @@ export class NativeDirectProvider {
         let probeItems;
         let probeSuppressed = false;
         try {
-          const probe = createToolCallSplitter({ policy });
+          const probe = createToolCallSplitter({ policy, inertTools: context.bridgeText === true && !policy.enabled });
           probeItems = [...probe.push(rawText), ...probe.flush({ interrupted: !modelComplete })];
           probeSuppressed = probe.suppressed;
         } catch (probeError) {
@@ -876,7 +876,7 @@ export class NativeDirectProvider {
                 rebased = true;
               } else if (incremental) {
                 if (liveSyncedLength > 0) await deliver({ reset: true, sameResponseIdentity: true, response: identity });
-                liveSplitter = createToolCallSplitter({ policy }); liveItems = []; liveContent = ''; livePreCallContent = ''; liveCalls = []; publishedContent = ''; publishedCalls = 0; liveSyncedLength = 0; liveToolError = null; liveToolErrorTailStart = 0; liveToolErrorDeadline = null;
+                liveSplitter = createToolCallSplitter({ policy, inertTools: context.bridgeText === true && !policy.enabled }); liveItems = []; liveContent = ''; livePreCallContent = ''; liveCalls = []; publishedContent = ''; publishedCalls = 0; liveSyncedLength = 0; liveToolError = null; liveToolErrorTailStart = 0; liveToolErrorDeadline = null;
               }
             }
             if (id) snapshotId = id;
@@ -1074,7 +1074,7 @@ export class NativeDirectProvider {
         items = liveItems;
       }
       else {
-        const splitter = createToolCallSplitter({ policy });
+        const splitter = createToolCallSplitter({ policy, inertTools: context.bridgeText === true && !policy.enabled });
         items = [...splitter.push(rawText), ...splitter.flush()];
         outputSuppressed = Boolean(splitter.suppressed);
       }

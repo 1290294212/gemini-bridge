@@ -357,7 +357,7 @@ function matchUrlPreviewTrigger(str, i) {
   return partial ? 'partial' : 'none';
 }
 
-export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBytes(12).toString('hex'), policy = compileToolPolicy([]) } = {}) {
+export function createToolCallSplitter({ inertTools = false, newId = () => 'call_' + crypto.randomBytes(12).toString('hex'), policy = compileToolPolicy([]) } = {}) {
   let pending = '', scanned = 0, seen = 0, closed = false, suppressed = false, bytes = 0, consumedChars = 0;
   let mode = 'text', marker = '`', fenceLength = 3, toolBody = '', toolBytes = 0, headerBytes = 0, inlineTicks = 0;
   let hasVisibleContent = false, leadingWhitespace = '', heldMarkerLine = null, heldMarkerOffset = 0;
@@ -438,7 +438,7 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
       const length = end - i;
       // Historical successful responses may append an actual block after prose.
       // It still needs an exact label/newline and cannot be inside inline code.
-      if (allowToolFence && !ticks && length >= 3 && eol && /^[ \t]*tool_call[ \t]*$/.test(text.slice(end))) {
+      if (!inertTools && allowToolFence && !ticks && length >= 3 && eol && /^[ \t]*tool_call[ \t]*$/.test(text.slice(end))) {
         if (i) pushContent(events, text.slice(0, i));
         mode = 'tool'; fenceLength = length; headerBytes = Buffer.byteLength(text.slice(i) + eol);
         if (persistTicks) inlineTicks = 0;
@@ -532,7 +532,7 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
       }
       inlineText(text, raw, eol, events, interrupted); return;
     }
-    const label = info.trim();
+    const label = inertTools ? '' : info.trim();
     if (label === 'tool_call' && run[0] === '`') {
       if (final && !eol) fail('TRUNCATED_TOOL_CALL', 502);
       mode = 'tool'; inlineTicks = 0; fenceLength = run.length; headerBytes = Buffer.byteLength(raw);

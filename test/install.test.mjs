@@ -30,7 +30,7 @@ test('installer stages complete packages, distinguishes existing versions and pr
   const configDir = path.join(dir, 'config');
   const packageDir = path.join(dir, 'source');
   await fs.mkdir(packageDir);
-  for (const entry of ['plugin.json','sidecars','src','vendor','panel','assets','README.md','LICENSE',
+  for (const entry of ['plugin.json', 'hooks.json','sidecars','src','vendor','panel','assets','README.md','LICENSE',
     'THIRD_PARTY_NOTICES.md','install.command','install.sh','install.cmd','scripts']) {
     await fs.cp(path.join(root, entry), path.join(packageDir, entry), { recursive: true });
   }
@@ -45,6 +45,7 @@ test('installer stages complete packages, distinguishes existing versions and pr
     const result = await installPlugin({ packageDir, configDir, ensureAppClosed: async () => { checks++; },
       confirm(plan) { assert.equal(plan.operation, operation); return true; } });
     assert.equal(checks - before, 2);
+    assert.ok(JSON.parse(await fs.readFile(path.join(result.destination, 'hooks.json')))['gemini-bridge-route'].PreInvocation);
     assert.equal(JSON.parse(await fs.readFile(path.join(result.destination, 'plugin.json'))).version, version);
     if (result.installed) {
       assert.equal(JSON.parse(await fs.readFile(path.join(result.backup, 'plugin.json'))).version, result.installed);
@@ -55,6 +56,10 @@ test('installer stages complete packages, distinguishes existing versions and pr
   await install('1.3.4', '升级');
   await install('1.3.4', '重装');
   const last = await install('1.3.3', '降级');
+  const entry='src/pre-invocation.mjs';
+  await fs.rm(path.join(packageDir,entry));
+  await assert.rejects(installPlugin({packageDir,configDir,ensureAppClosed:async()=>{},confirm:()=>true}),{code:'ENOENT'});
+  await fs.copyFile(path.join(root,entry),path.join(packageDir,entry));
   await fs.rm(path.join(packageDir, 'vendor/gemini-app2api/src/gateway/outbound-proxy.mjs'));
   await assert.rejects(installPlugin({ packageDir, configDir, ensureAppClosed: async () => {}, confirm: () => true }),
     { code: 'ERR_MODULE_NOT_FOUND' });

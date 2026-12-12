@@ -13,7 +13,7 @@ let selectionExpanded = false;
 let lastRequestLogKey = '';
 const tabNames = ['session', 'accounts', 'logs'];
 const initialQuotaRequested = new Set();
-const refreshingAccounts = new Set();
+const refreshingAccounts = new Map();
 let displayedQuota = new Map();
 
 const date = value => Number.isFinite(Date.parse(value))
@@ -46,24 +46,31 @@ function notice(message, error = false) {
   scheduleNotice();
 }
 
+let nextUpdateCheck = 0;
 async function checkUpdates(force = false) {
   const button = $('check-updates'), link = $('download-update');
+  if (button.disabled || (!force && (document.hidden || Date.now() < nextUpdateCheck))) return;
   button.disabled = true;
+  button.setAttribute('aria-busy','true');
+  nextUpdateCheck = Date.now() + 3600000;
   try {
     const update = await api('/api/updates/check', { force });
     const version = typeof update.latest === 'string' && /^(?:0|[1-9]\d{0,8})(?:\.(?:0|[1-9]\d{0,8})){2}$/.test(update.latest)
       ? update.latest : null;
-    link.hidden = update.status !== 'available' || !version;
+    if (!version || !['available', 'current'].includes(update.status)) throw Error();
+    if (Number.isFinite(update.nextCheckAt)) nextUpdateCheck = update.nextCheckAt;
+    link.hidden = update.status !== 'available';
+    button.dataset.available = String(!link.hidden);
+    button.setAttribute('aria-label', button.textContent.trim() + (link.hidden ? '' : '，发现新版 v' + version) + '，点击检测最新版本');
     if (link.hidden) link.removeAttribute('href');
     else {
       link.href = `https://github.com/1290294212/gemini-bridge-for-antigravity/releases/download/v${version}/gemini-bridge-for-antigravity-${version}.zip`;
       link.textContent = `下载 v${version}`;
     }
-    if (force) notice(update.status === 'unavailable' ? '暂时无法检查更新，请稍后再试。'
-      : link.hidden ? '暂无更新的正式版。' : '下载并解压后，运行包内安装助手。', update.status === 'unavailable');
+    if (force) notice(link.hidden ? '暂无更新的正式版。' : '发现新版 v' + version + '，点击下载链接获取安装包。');
   } catch {
     if (force) notice('暂时无法检查更新，请稍后再试。', true);
-  } finally { button.disabled = false; }
+  } finally { button.disabled = false; button.setAttribute('aria-busy','false'); }
 }
 
 function switchTab(tab) {
@@ -269,6 +276,12 @@ function renderRequestLog() {
         ['同步提示文本', ...byteMeasure(record.contextSyncPromptBytes)], ['检查提示文本', ...byteMeasure(record.contextCheckPromptBytes)],
       ]],
       ['上下文', [
+        ['系统指令', lookup({ sections: '分区更新', whole: '完整发送', omitted: '未附正文' }, record.systemMode)],
+        ['指令预估载荷', ...byteMeasure(record.systemSentBytes)],
+        ['分区预估减少', ...byteMeasure(record.systemSavedBytes > 0 ? record.systemSavedBytes : null)],
+        ['新增消息预估载荷', ...byteMeasure(record.deltaMessageBytes)],
+        ['回执方式', lookup({ inline: '首轮合并', staged: '独立预同步' }, record.snapshotMode)],
+        ['回复格式', lookup({ final: '直接正文', compact: '工具请求', legacy: '兼容旧格式' }, record.replyFormat)],
         ['格式纠正', lookup({ attempted: '已尝试一次', succeeded: '原会话纠正成功' }, record.jsonRepair)],
         ['历史消息', record.expectedHistoryMessages == null ? amount(record.historyMessages, '条') : undefined],
         ['已确认前缀 / 入站消息', Number.isFinite(record.expectedHistoryMessages) && Number.isFinite(record.historyMessages)
@@ -478,6 +491,8 @@ function renderButtons() {
   const hasSelected = !!$('execution-account').value && !!$('model').value;
   const hasReadyAccount = state.accounts.some(account => account.status === 'ready');
 
+  $('renew-route').hidden = !state.enabled;
+  $('renew-route').disabled = working || !canSwitch || !state.enabled || accountById(saved?.accountId)?.status !== 'ready';
   $('mode-toggle').disabled = working || !canSwitch || (!state.enabled && !saved && !hasReadyAccount);
   if (pendingEnable) {
     $('apply-selection').textContent = '保存并启用接管';
@@ -529,7 +544,11 @@ function renderState() {
 
   if (state.enabled) {
     $('mode-title').textContent = 'Gemini 全局接管';
-    $('mode-help').textContent = '后续所有新建与已有对话都自动由下方配置的 Gemini 账号和模型接管。';
+    $('mode-help').textContent = !saved ? '请先选择可用账号并保存配置。'
+      : state.host.route === 'paused' ? '已收到迟到的宿主请求。自动续接仍暂停，空闲时重新连接可恢复。'
+      : ['unconfirmed','failed'].includes(state.host.route)
+      ? '未能确认宿主请求到达，可能使用原生额度。自动续接已暂停，请在空闲时重新连接。'
+      : '通道状态依据近期宿主流量。具体对话是否经过 Bridge，请查看请求日志。';
   } else if (isPending) {
     $('mode-title').textContent = '待保存配置后启用';
     $('mode-help').textContent = '请在下方确认账号、模型与思考档位，点击「保存并启用接管」立即生效。';
@@ -545,9 +564,15 @@ function renderState() {
   const showTakeover = !!state.enabled && !!saved;
   $('takeover-indicator').hidden = !showTakeover;
   if (showTakeover) {
-    $('takeover-text').textContent = state.host.status === 'busy'
-      ? 'Gemini 接管会话中 · 回合执行中'
-      : 'Gemini 接管会话中';
+    const route = state.host.route;
+    $('takeover-indicator').classList.toggle('uncertain', route !== 'observed');
+    $('takeover-text').textContent = ({
+      observed: '接管已开启 · 近期收到宿主请求',
+      paused: '近期收到请求 · 续接暂停',
+      stale: '接管待确认 · 等待空闲续接',
+      failed: '接管待确认 · 续接失败',
+      unconfirmed: '接管待确认 · 未收到请求',
+    })[route] || '接管已开启 · 等待宿主请求';
   }
 
   $('host-status').textContent = ({
@@ -562,7 +587,7 @@ function renderState() {
     ? `${name(accountById(saved.accountId))} · ${modelName(saved.model)} · ${saved.thinking === 2 ? '深入' : '标准'}`
     : '尚未配置';
   $('header-binding-pill').textContent = bindingSummary;
-  $('binding-status').textContent = saved ? (state.enabled ? '接管中' : '已保存') : '尚未配置';
+  $('binding-status').textContent = saved ? (state.enabled ? '已配置' : '已保存') : '尚未配置';
   $('binding-status').className = 'badge ' + (saved ? (state.enabled ? 'badge-ok' : 'badge-accent') : '');
   $('current-binding').textContent = saved
     ? `当前配置：${bindingSummary}`
@@ -733,10 +758,62 @@ function renderAccountQuota(account, previous, current) {
   return box;
 }
 
+const accountSort = $('account-sort');
+const orderButton = $('account-order');
+const sortPreference = 'geminiBridge.accountSort';
+const directionPreference = 'geminiBridge.accountOrder';
+let descending = false;
+accountSort.value = 'default';
+try {
+  const key = window.localStorage?.getItem(sortPreference);
+  if (['5h', '7d', 'reset5h', 'reset7d', 'collected'].includes(key)) {
+    accountSort.value = key;
+    descending = window.localStorage?.getItem(directionPreference) === 'desc';
+  }
+} catch { /* Storage may be unavailable in embedded views. */ }
+
+function changeAccountSort() {
+  if (accountSort.value === 'default') descending = false;
+  try {
+    window.localStorage?.setItem(sortPreference, accountSort.value);
+    window.localStorage?.setItem(directionPreference, descending ? 'desc' : 'asc');
+  } catch { /* Sorting remains available in the current view. */ }
+  if (state) renderAccounts();
+}
+accountSort.onchange = changeAccountSort;
+orderButton.onclick = () => {
+  if (orderButton.disabled || accountSort.value === 'default') return;
+  descending = !descending;
+  changeAccountSort();
+};
+
+function orderedAccounts(accounts, selectedId, order, reverse) {
+  const rank = account => {
+    if (order === 'collected') return Date.parse(account.quota?.updatedAt);
+    if (order === 'default') return 0;
+    const slot = order.endsWith('7d') ? 1 : 0;
+    const view = quotaView(account.quota?.usageRows?.find(row => quotaSlotRank(row) === slot));
+    if (order.startsWith('reset')) return Date.parse(view.refreshAt);
+    return view.percent;
+  };
+  // Sort a projection only. Preserve host order for ties and unknown values.
+  return accounts.map(account => {
+    const value = rank(account);
+    const score = Number.isFinite(value) ? (reverse ? -value : value) : Infinity;
+    return { account, value: account.id === selectedId ? -Infinity : score };
+  }).sort((a, b) => a.value === b.value ? 0 : a.value - b.value).map(item => item.account);
+}
+
 function renderAccounts() {
   const previousQuota = displayedQuota;
   displayedQuota = new Map();
   const list = $('accounts-list'); list.replaceChildren();
+  accountSort.disabled = !(state?.accounts?.length > 1);
+  orderButton.disabled = accountSort.disabled || accountSort.value === 'default';
+  orderButton.dataset.order = descending ? 'desc' : 'asc';
+  orderButton.title = accountSort.value === 'default' ? '默认排序不区分方向'
+    : descending ? '当前倒序，点击切换为正序' : '当前正序，点击切换为倒序';
+  orderButton.setAttribute('aria-label', orderButton.title);
   if (!state?.accounts?.length) {
     const empty = document.createElement('p');
     empty.className = 'muted';
@@ -745,7 +822,7 @@ function renderAccounts() {
     return;
   }
   const saved = activeBinding();
-  for (const account of state.accounts) {
+  for (const account of orderedAccounts(state.accounts, saved?.accountId, accountSort.value, descending)) {
     const isSelected = account.id === saved?.accountId;
     const row = document.createElement('div');
     row.className = 'account-row' + (isSelected ? ' selected' : '');
@@ -778,15 +855,20 @@ function renderAccounts() {
         $('edit-error').hidden = true;
         $('edit-dialog').showModal();
         $('edit-note').focus();
-      }),
+      }, 'account-note-btn'),
       refreshBtn,
-      rowButton('重新授权', () => openLogin(account)),
+      rowButton('重新授权', () => openLogin(account), 'account-reauth-btn'),
       rowButton('移除账号', () => {
         removeAccountId = account.id;
-        $('remove-account-label').textContent = displayName + ' · ' + account.email;
+        $('remove-account-label').textContent = account.email && account.email !== displayName
+          ? displayName + ' · ' + account.email : displayName;
+        $('remove-current').hidden = !isSelected;
+        keepMappingsInput.checked = true;
+        updateRemovePrompt();
         $('remove-error').hidden = true;
         $('remove-dialog').showModal();
-      }),
+        $('cancel-remove').focus();
+      }, 'account-remove-btn'),
     );
 
     const currentQuota = [];
@@ -798,16 +880,19 @@ function renderAccounts() {
 
 async function refreshAccountQuota(accountId, { silent = false } = {}) {
   if (!accountId || refreshingAccounts.has(accountId)) return;
-  refreshingAccounts.add(accountId);
+  const operation = Symbol();
+  refreshingAccounts.set(accountId, operation);
   if (state) renderAccounts();
   try {
     await api('/api/account/quota', { accountId });
   } catch (error) {
-    if (!silent) notice(humanError(codeOf(error)), true);
+    if (!silent && refreshingAccounts.get(accountId) === operation) notice(humanError(codeOf(error)), true);
   } finally {
-    refreshingAccounts.delete(accountId);
-    if (state) renderAccounts();
-    await load();
+    if (refreshingAccounts.get(accountId) === operation) {
+      refreshingAccounts.delete(accountId);
+      if (state) renderAccounts();
+      await load();
+    }
   }
 }
 
@@ -840,6 +925,8 @@ async function load() {
       $('activity-origin').textContent = '状态未知';
       $('activity-origin').className = 'badge badge-warn';
       $('activity').textContent = '暂时无法确认当前请求状态。';
+      $('takeover-indicator').classList.toggle('uncertain', true);
+      $('takeover-text').textContent = '接管待确认 · 面板连接异常';
       $('host-status').textContent = '暂时无法确认会话状态';
       $('host-dot').className = 'dot';
       renderBanners();
@@ -897,7 +984,7 @@ $('selection-form').onsubmit = event => {
         : updated.mapping?.status === 'unmapped' ? '已切换账号。下一条消息会为此账号建立 Gemini 会话并同步上下文。' : undefined;
     }
   }, shouldEnable
-    ? '已保存配置，Gemini 正在接管所有对话。'
+    ? '已保存配置并开启接管，请查看通道状态。'
     : (state?.enabled ? '配置已更新，后续对话将使用新配置。' : '配置已保存，开启总开关后生效。'));
 };
 
@@ -915,6 +1002,10 @@ for (const id of ['execution-account', 'model', 'thinking']) {
   $(id).onchange = () => { editingSelection = true; renderSelectionMeta(); renderButtons(); };
 }
 
+$('renew-route').onclick = () => {
+  if (!state?.enabled || $('renew-route').disabled) return;
+  return action(() => api('/api/mode', { enabled:true, renew:true, conversationId }), '已重新设置通道，等待宿主请求。');
+};
 $('mode-toggle').onclick = () => {
   if (!state) return;
   const saved = activeBinding();
@@ -1119,13 +1210,37 @@ $('edit-form').onsubmit = event => {
   }, '备注已保存。', 'edit');
 };
 $('cancel-edit').onclick = () => $('edit-dialog').close();
-$('cancel-remove').onclick = () => $('remove-dialog').close();
-$('confirm-remove').onclick = () => action(async () => {
-  await api('/api/account/remove', { accountId: removeAccountId });
-  initialQuotaRequested.delete(removeAccountId);
-  $('remove-dialog').close();
-  lastAccountsKey = ''; editingSelection = false;
-}, '本机账号已移除。', 'remove');
+const removeDialog = $('remove-dialog');
+const keepMappingsInput = $('keep-mappings');
+function updateRemovePrompt() {
+  const keep = keepMappingsInput.checked;
+  $('remove-cost').dataset.purge = String(!keep);
+  $('remove-cost').textContent = keep
+    ? '重新添加并选用同一 Google 账号后，下次发送时会核对历史，优先增量追平。移除本身不消耗额度。'
+    : '将同时清除该账号在本机的所有会话映射和同步进度，无法撤销。重新添加后继续旧会话需要全量同步，消耗较多额度。';
+  $('confirm-remove').textContent = keep ? '确认移除' : '移除并清除映射';
+}
+keepMappingsInput.onchange = updateRemovePrompt;
+$('cancel-remove').onclick = () => removeDialog.close();
+removeDialog.addEventListener('cancel', event => {
+  if ($('confirm-remove').disabled) event.preventDefault();
+});
+$('confirm-remove').onclick = () => {
+  if (!removeDialog.open || !removeAccountId || working) return;
+  const accountId = removeAccountId, keepMappings = keepMappingsInput.checked;
+  return action(async () => {
+    keepMappingsInput.disabled = $('confirm-remove').disabled = $('cancel-remove').disabled = true;
+    try {
+      await api('/api/account/remove', { accountId, keepMappings });
+      initialQuotaRequested.delete(accountId);
+      refreshingAccounts.delete(accountId);
+      removeDialog.close();
+      lastAccountsKey = ''; editingSelection = false;
+    } finally {
+      keepMappingsInput.disabled = $('confirm-remove').disabled = $('cancel-remove').disabled = false;
+    }
+  }, keepMappings ? '本机账号已移除，原有会话映射已保留。' : '本机账号及会话映射已移除。', 'remove');
+};
 
 const networkLabels = { good: '正常', slow: '延迟偏高', high: '高延迟', timeout: '超时', offline: '不可达' };
 const networkServices = {
@@ -1205,12 +1320,17 @@ function pollVisible() {
   if (!document.hidden) {
     load();
     localPoll = setInterval(load, 3000);
+    return checkUpdates();
   }
 }
 document.addEventListener('visibilitychange', pollVisible);
 $('check-updates').onclick = () => checkUpdates(true);
 void checkUpdates();
-setInterval(() => { if (!document.hidden && state) renderAccounts(); }, 15000);
+setInterval(() => {
+  if (document.hidden) return;
+  if (state) renderAccounts();
+  return checkUpdates();
+}, 15000);
 await load();
 await fetchInitialQuotas();
 pollVisible();

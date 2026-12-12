@@ -853,7 +853,7 @@ test('preserves requested names from parametersJsonSchema and more than 64 decla
 });
 
 // Real pinned provider + native codec, fake wire transport only: no auth or network.
-async function wireFixture({ text = JSON.stringify({ role: 'assistant', content: 'Actual fixture answer.' }),
+async function wireFixture({ splitProtocol = false, text = JSON.stringify({ role: 'assistant', content: 'Actual fixture answer.' }),
   mode = 3, thinking = 2, complete = true, end = true, failOpen = false,
   endDelayMs = 0, terminalHttpStatus = 200, timeoutMs = 1000, withContinuation = false,
   attribution, fallback, downgradeReason, rejectSecond, stageContext = false,
@@ -867,7 +867,7 @@ async function wireFixture({ text = JSON.stringify({ role: 'assistant', content:
     ...(fallback === undefined ? [] : [v(11, fallback)]),
     ...(downgradeReason === undefined ? [] : [v(31, downgradeReason)]),
   ])));
-  const gemini = createGemini({ stageContext,
+  const gemini = createGemini({ stageContext, splitProtocol,
     timeoutMs,
     async getAccessToken(accountId) { seen.tokens.push(accountId); return 'synthetic-fixture-token'; },
     async uploadImages(token, images) {
@@ -1649,4 +1649,382 @@ test('explicit receipt recovery survives restart and rolls back failed persisten
   }});
   await assert.rejects(replay.generate('a',input,scope), {code:'INVALID_ASSISTANT_MESSAGE'});
   assert.equal((await g.generate('a',input,scope)).session.mode,'continued');
+});
+
+const splitReply = (prompt, answer) => {
+  const receipt = prompt.match(/CONTEXT_RECEIPT=([a-f0-9]{32})/)?.[1];
+  return receipt ? 'CONTEXT_RECEIPT=' + receipt + '\n' + answer : answer;
+};
+const requestsBlock = calls => '```json\n' + JSON.stringify({calls}) + '\n```';
+test('preview: raw final text preserves invalid JSON escapes, Markdown and examples without executing them', () => {
+  const prepared = prepareRequest(body());
+  const content = '说明 "a"\nC:\\project\\new\\test \u005c\u005cvert{}\n' + requestsBlock([{name:'manage_task',arguments:args}]);
+  assert.deepEqual(decodeAssistant('FINAL\r\n'+content,prepared,true),{role:'assistant',content});
+  assert.throws(()=>decodeAssistant('FINAL\n  ',prepared,true));
+  assert.throws(()=>decodeAssistant('FINAL\n答复',prepared));
+  const required = prepareRequest({...body(),toolConfig:{functionCallingConfig:{mode:'ANY'}}});
+  assert.throws(()=>decodeAssistant('FINAL\n答复',required,true),code('TOOL_CHOICE_NOT_SATISFIED'));
+});
+test('preview: compact tool records remain strict, ordered, scoped and schema checked', () => {
+  const prepared = prepareRequest({...body(),toolConfig:{functionCallingConfig:{mode:'AUTO',allowedFunctionNames:['manage_task']}}});
+  const entry = {name:'manage_task',arguments:args};
+  const result=decodeAssistant(requestsBlock([entry,{...entry,arguments:{...args,TaskName:'Next'}}]),prepared,true);
+  assert.equal(new Set(result.tool_calls.map(x=>x.id)).size,2);
+  assert.deepEqual(plain(result.tool_calls[0].function),entry);
+  for (const text of [requestsBlock([{...entry,name:'host_tool_0'}]),requestsBlock([{...entry,arguments:{}}]),
+    requestsBlock([{...entry,id:'model-provided'}]),requestsBlock([]),requestsBlock([entry])+' prose',
+    requestsBlock([entry])+'\n'+requestsBlock([entry]), JSON.stringify({calls:[entry]}),
+    '```json\n{"calls":[],"calls":[]}\n```', 'some prose\n'+requestsBlock([entry])]) {
+    assert.throws(()=>decodeAssistant(text,prepared,true));
+  }
+});
+test('preview: single initialization binds receipt, parallel calls and subsequent results to the same prefix', async () => {
+  let token;
+  const {gemini,seen}=await wireFixture({stageContext:true,splitProtocol:true,withContinuation:true,
+    replyForTurn(n,prompt){
+      if(n===1){token=prompt.match(/CONTEXT_RECEIPT=([a-f0-9]{32})/)[1];
+        return splitReply(prompt,requestsBlock([{name:'manage_task',arguments:args},{name:'host_tool_1',arguments:args}]));}
+      if(n===3) return token;
+      return 'FINAL\n完成。';
+    }});
+  const input=body(),scope={accountId:'a',conversationId:'preview',model:'gemini-neon',thinking:2};
+  const first=await gemini.generate('a',input,scope);
+  assert.equal(seen.turns.length,1);
+  assert.equal(gemini.getMapping(scope).contextCheckKind,'receipt');
+  const answer=first.response.candidates[0].content;
+  input.contents.push(answer,{role:'user',parts:answer.parts.map(({functionCall:{id,name}})=>({functionResponse:{id,name,response:{result:'OK'}}}))});
+  const next=await gemini.generate('a',input,scope);
+  assert.equal(next.session.reason,'matched_history');
+  assert.doesNotMatch(seen.turns[1].messages[0].content,/first task|CONTEXT_RECEIPT/);
+  assert.equal(next.response.candidates[0].content.parts[0].text,'完成。');
+  await gemini.checkContext(scope);
+  assert.equal(gemini.getMapping(scope).syncedMessageCount,input.contents.length);
+});
+test('preview: missing or wrong receipt and missing remote fail before tool delivery, without replay',async()=>{
+  for(const variant of ['missing','wrong','remote']){
+    const {gemini,seen}=await wireFixture({splitProtocol:true,stageContext:true,withContinuation:variant!=='remote',
+      replyForTurn(n,prompt){const text=requestsBlock([{name:'manage_task',arguments:args}]);
+        return variant==='missing'?text:variant==='wrong'?'CONTEXT_RECEIPT='+'f'.repeat(32)+'\n'+text:splitReply(prompt,text);}});
+    const scope={accountId:'a',conversationId:'fail'};
+    await assert.rejects(gemini.generate('a',body(),scope),code('CONTEXT_CHECK_FAILED'));
+    assert.equal(gemini.getMapping(scope).syncedMessageCount,0);
+    assert.equal(seen.turns.length,1);
+  }
+});
+
+test('preview: compare 40 identical host turns through the pinned provider with simulated frames',async t=>{
+  for (const splitProtocol of [false,true]) {
+    const answer = '完成。保留早期决定“蓝签”。';
+    const {gemini,seen}=await wireFixture({stageContext:true,splitProtocol,withContinuation:true,replyForTurn(n,text){
+      if(splitProtocol) return splitReply(text,'FINAL\n'+answer);
+      return n===1 ? text.match(/CONTEXT_RECEIPT=([0-9a-f]{32})/)[1] : JSON.stringify({role:'assistant',content:answer});
+    }});
+    let input=body(), bytes=0, attempts=0, initial;
+    for(let i=0;i<40;i++){
+      const metrics={};
+      const result=await gemini.generate('a',input,{conversationId:'forty',onRequestMetrics:m=>Object.assign(metrics,m)});
+      assert.equal(result.session.reason,i?'matched_history':'first_request');
+      assert.equal(result.response.candidates[0].content.parts[0].text,answer);
+      if(!i){
+        initial=metrics.sentPromptBytes;
+        assert.equal(metrics.snapshotMode,splitProtocol?'inline':'staged');
+      }
+      assert.equal(metrics.replyFormat,splitProtocol?'final':'legacy');
+      bytes+=metrics.sentPromptBytes; attempts+=metrics.providerAttempts;
+      input=followedBy(input,result.response,'继续');
+    }
+    assert.equal(attempts,splitProtocol?40:41);
+    assert.equal(bytes,seen.turns.reduce((acc,x)=>acc+Buffer.byteLength(x.messages[0].content),0));
+    t.diagnostic(JSON.stringify({splitProtocol,attempts,initial,bytes,delta:seen.turns.at(-1).messages[0].content.length,deltaBytes:Buffer.byteLength(seen.turns.at(-1).messages[0].content)}));
+  }
+});
+test('preview: persisted receipts, account catch-up, restart and explicit staged initialization', async t=>{
+  const fs = await import('node:fs/promises'), os = await import('node:os'), path = await import('node:path');
+  const { createPersistentContinuationStore } = await import('../src/session-persistence.mjs');
+  const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'bridge-v2-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const options={conversationId:'handover'}, scope={ ...options,accountId:'a',model:'gemini-neon',thinking:2 };
+  const prompts=[], receipts=new Map(); let manual=false;
+  const provider={async runTurn(account,request,delta,ctx){
+    const prompt=(ctx.wireMessages??request.messages)[0].content;
+    prompts.push(prompt);
+    const id=manual?'reset':'remote-'+account;
+    if(ctx.continuation)assert.equal(ctx.continuation.expectedConvId,id);
+    const token=prompt.match(/CONTEXT_RECEIPT=([0-9a-f]{32})/)?.[1];
+    if(token) receipts.set(account,token);
+    const content=manual && token ? token : prompt.startsWith('Return only the exact CONTEXT_RECEIPT') ? receipts.get(account)
+      : splitReply(prompt,'FINAL\n已完成 '+account);
+    return complete(undefined,{content,continuationHandle:{...sessionHandle(),conversationId:id}});
+  }};
+  const open=async()=>createGemini({splitProtocol:true,provider,getAccessToken:async()=> 'fixture',continuationStore:await createPersistentContinuationStore({dataDir:root})});
+  let g=await open(),input=body();
+  for(const [account,reason] of [['a','first_request'],['a','matched_history'],['b','first_request'],['a','account_catch_up']]){
+    const result=await g.generate(account,input,options);
+    assert.equal(result.session.reason,reason);
+    input=followedBy(input,result.response,'继续');
+  }
+  assert.match(prompts[3],/已完成 b/); assert.match(prompts[3],/Do not replay/);
+  assert.doesNotMatch(prompts[3],/first task/);
+  g=await open();
+  await g.checkContext(scope);
+  const result=await g.generate('a',input,options);
+  assert.equal(result.session.reason,'matched_history');
+  assert.equal(g.getMapping(scope).syncVersion,1);
+  manual=true;
+  g.requestContextInitialization({...scope,geminiConversationId:'remote-a'});
+  const reset=await g.generate('a',followedBy(input,result.response),options);
+  assert.equal(reset.session.reason,'manual_sync');
+  assert.equal(prompts.length,8);
+  assert.equal(g.getMapping(scope).syncVersion,2);
+  assert.equal(g.getMapping(scope).geminiConversationId,'reset');
+});
+test('preview: interrupted first turn does not publish tools, advance, or auto resend',async()=>{
+  const {gemini,seen}=await wireFixture({stageContext:true,splitProtocol:true,withContinuation:true,complete:false,
+    replyForTurn:(n,prompt)=>splitReply(prompt,requestsBlock([{name:'manage_task',arguments:args}]))});
+  const scope={accountId:'a',conversationId:'aborted'};
+  await assert.rejects(gemini.generate('a',body(),scope));
+  await assert.rejects(gemini.generate('a',body(),scope),code('CONTEXT_SYNC_REQUIRED'));
+  assert.equal(seen.turns.length,1);
+  assert.equal(gemini.getMapping(scope).syncedMessageCount,0);
+});
+
+test('preview: failed checkpoint write cannot persist a tool call the host never received',async()=>{
+  const {ContinuationStore}=await import('../src/continuation.mjs');
+  const store=new ContinuationStore();
+  let saves=0, disk;
+  store.flush=async()=>{
+    if (++saves===2) throw Object.assign(Error(),{code:'CONTINUATION_STORAGE_FAILED'});
+    disk=store.exportState();
+  };
+  const scope={accountId:'a',conversationId:'save'};
+  const g=createGemini({splitProtocol:true,continuationStore:store,getAccessToken:async()=> 'fixture',
+    provider:{async runTurn(a,request){return complete(undefined,{content:splitReply(request.messages[0].content,
+      requestsBlock([{name:'manage_task',arguments:args}])),continuationHandle:sessionHandle()});}}});
+  await assert.rejects(g.generate('a',body(),scope),code('CONTINUATION_STORAGE_FAILED'));
+  assert.equal(disk.records[0].status,'blocked');
+  assert.equal(disk.records[0].prefixLength,0);
+  assert.equal(disk.records[0].progress.syncedMessageCount,0);
+  assert.deepEqual(disk.records[0].toolCalls,[]);
+  assert.throws(()=>new ContinuationStore({snapshot:disk}).begin({...scope,hostContext:body()}),code('CONTEXT_SYNC_REQUIRED'));
+});
+test('preview: two same-name tools can return in reverse order after restart',async()=>{
+  const {ContinuationStore}=await import('../src/continuation.mjs');
+  const store=new ContinuationStore(),scope={accountId:'a',conversationId:'same-name'},input=body();
+  const open=continuationStore=>createGemini({splitProtocol:true,continuationStore,getAccessToken:async()=> 'fixture',provider:{
+    async runTurn(a,request,d,ctx){
+      const text=(ctx.wireMessages??request.messages)[0].content;
+      if(ctx.continuation) {
+        assert.deepEqual(JSON.parse(text.split('in call order: ')[1].split('\n')[0]),ids);
+        return complete(undefined,{content:'FINAL\nOK',continuationHandle:sessionHandle()});
+      }
+      return complete(undefined,{content:splitReply(text,requestsBlock(['one','two'].map(TaskName=>({
+        name:'manage_task',arguments:{ ...args,TaskName }
+      })))),continuationHandle:sessionHandle()});
+    }
+  }});
+  const first=await open(store).generate('a',input,scope);
+  const reply=first.response.candidates[0].content;
+  const ids=reply.parts.map(p=>p.functionCall.id);
+  input.contents.push(reply,{role:'user',parts:[...ids].reverse().map((id,i)=>({functionResponse:{id,name:'manage_task',response:{i}}}))});
+  await open(new ContinuationStore({snapshot:store.exportState()})).generate('a',input,scope);
+});
+test('preview: literal tool_call examples in a final answer remain inert through transport',async()=>{
+  const example='```tool_call\n{"name":"manage_task","arguments":{}}\n```';
+  const {gemini}=await wireFixture({splitProtocol:true,stageContext:true,withContinuation:true,
+    replyForTurn:(n,text)=>splitReply(text,'FINAL\n'+example)});
+  const r=await gemini.generate('a',body(),{conversationId:'literal'});
+  assert.deepEqual(plain(r.response.candidates[0].content.parts),[{text:example}]);
+});
+
+test('preview: no conflicting upstream tool or format directive on first and image turns',async()=>{
+  const {gemini,seen}=await wireFixture({stageContext:true,splitProtocol:true,withContinuation:true,
+    replyForTurn:(n,text)=>splitReply(text,'FINAL\n完成')});
+  const input=body(),scope={conversationId:'preview-images'};
+  const first=await gemini.generate('a',input,scope);
+  const next=followedBy(input,first.response,'检查图片');
+  next.contents.at(-1).parts.push({inlineData:{mimeType:'image/png',data:'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='}});
+  await gemini.generate('a',next,scope);
+  assert.equal(seen.uploads.length,1);
+  for(const {messages} of seen.turns){
+    assert.doesNotMatch(messages[0].content,/Tool calls are prohibited|one JSON assistant message/);
+    assert.match(messages[0].content,/FINAL/);
+  }
+  assert.match(seen.turns[1].messages[0].content,/"attachment":1/);
+});
+
+test('preview: changed tools travel once, correction cannot turn text into a tool request',async()=>{
+  const {gemini,seen}=await wireFixture({splitProtocol:true,stageContext:true,withContinuation:true,
+    replyForTurn:(n,text)=>n===1?splitReply(text,'FINAL\nOK'):n===2?'{"role":"assistant","content":!}':
+      requestsBlock([{name:'tool_v2',arguments:args}])});
+  const scope={conversationId:'changed-catalog',accountId:'a'}, input=body();
+  const first=await gemini.generate('a',input,scope);
+  const next=followedBy(input,first.response);
+  next.tools[0].functionDeclarations.push(tool('tool_v2'));
+  await assert.rejects(gemini.generate('a',next,scope),code('INVALID_ASSISTANT_MESSAGE'));
+  assert.equal(seen.turns.length,3);
+  assert.equal(seen.turns[1].messages[0].content.split('Host tool tool_v2').length,2);
+  assert.doesNotMatch(seen.turns[2].messages[0].content,/Host tool|first task/);
+  assert.equal(gemini.getMapping(scope).syncedMessageCount,input.contents.length);
+});
+
+test('preview: one short correction for malformed compact calls, with no snapshot or receipt replay',async()=>{
+  const {gemini,seen}=await wireFixture({splitProtocol:true,stageContext:true,withContinuation:true,
+    replyForTurn:(n,text)=>n===1?splitReply(text,'```json\n{"calls":[{"name":!"broken"}]}\n```'):
+      requestsBlock([{name:'host_tool_1',arguments:args}])});
+  const scope={conversationId:'fix-once',accountId:'a'},metrics={};
+  const r=await gemini.generate('a',body(),{...scope,onRequestMetrics:m=>Object.assign(metrics,m)});
+  assert.equal(seen.turns.length,2);
+  assert.equal(metrics.jsonRepair,'succeeded');
+  assert.equal(metrics.providerAttempts,2);
+  assert.doesNotMatch(seen.turns[1].messages[0].content,/CONTEXT_RECEIPT|first task|broken/);
+  assert.equal(r.response.candidates[0].content.parts[0].functionCall.name,'host_tool_1');
+  assert.equal(gemini.getMapping(scope).contextCheckKind,'receipt');
+});
+test('preview: a legacy checkpoint upgrades on a delta without a new snapshot',async()=>{
+  const {ContinuationStore}=await import('../src/continuation.mjs');
+  const store=new ContinuationStore(), input=body(), scope={accountId:'a',conversationId:'legacy'};
+  const open=splitProtocol=>createGemini({splitProtocol,continuationStore:store,getAccessToken:async()=> 'fixture',provider:{
+    async runTurn(a,request,d,ctx){
+      const text=(ctx.wireMessages??request.messages)[0].content;
+      if(splitProtocol) {assert.ok(ctx.continuation);assert.match(text,/FINAL/);assert.doesNotMatch(text,/first task/);}
+      const token=text.match(/CONTEXT_RECEIPT=([a-f0-9]{32})/)?.[1];
+      return complete(undefined,{content:token??JSON.stringify({role:'assistant',content:'ok'}),continuationHandle:sessionHandle()});
+    }
+  }});
+  const first=await open(false).generate('a',input,scope);
+  const next=await open(true).generate('a',followedBy(input,first.response),scope);
+  assert.equal(next.session.reason,'matched_history');
+  assert.equal(store.getMapping(scope).syncVersion,1);
+});
+
+test('preview: plain text syntax failures and tool JSON remain distinct across multiple calls',async t=>{
+  const cases = ['C:\\work\\root', 'if (a \\vert{}\\vert{} b)', 'line one\nline two', 'the "quoted" section'];
+  let rejected=0;
+  const prepared=prepareRequest(body());
+  for(const raw of cases){
+    try{ decodeAssistant('{"role":"assistant","content":"'+raw+'"}',prepared); }
+    catch(error){ assert.equal(error.code,'INVALID_TOOL_JSON');rejected++; }
+    assert.equal(decodeAssistant('FINAL\n'+raw,prepared,true).content,raw);
+  }
+  assert.equal(rejected,4);
+  t.diagnostic('Injected broken JSON text envelopes rejected: '+rejected+'; corresponding FINAL bodies preserved: '+cases.length);
+});
+
+test('section delta: exact replacement, independent scopes, failed turn, cold restart and policy fallback', async () => {
+  const {ContinuationStore}=await import('../src/continuation.mjs');
+  const store=new ContinuationStore(), sent=[];
+  let failNext=false;
+  const open=continuationStore=>createGemini({splitProtocol:true,stageContext:false,continuationStore,getAccessToken:async()=> 'fixture',provider:{
+    async runTurn(account,r,d,ctx){
+      sent.push((ctx.wireMessages??r.messages)[0].content);
+      if(failNext){failNext=false;throw Object.assign(Error(),{code:'NATIVE_TURN_FAILED'});}
+      return complete(undefined,{content:'FINAL\nOK',continuationHandle:sessionHandle()});
+    }
+  }});
+  const g=open(store), input=body(),scope={accountId:'a',conversationId:'sections'};
+  const section=(name,value)=>'<'+name+'>\r\n'+value+'\r\n</'+name+'>';
+  const text=(rules,policy='ask')=>[section('identity','test'),section('terminal_sandbox',policy),
+    section('skills','stable-secret'.repeat(120)),section('subagents','unchanged'),section('user_rules',rules)].join('\r\n\r\n');
+  const sys=value=>({role:'user',parts:[{text:value}]});
+  input.systemInstruction=sys(text('old'));
+  const first=await g.generate('a',input,scope);
+  const next=followedBy(input,first.response,'继续');
+  next.systemInstruction=sys(text('new "文"'));
+  failNext=true;
+  await assert.rejects(g.generate('a',next,scope));
+  g.retryContinuations(scope);
+  const metrics={};
+  const result=await g.generate('a',next,{...scope,onRequestMetrics:m=>Object.assign(metrics,m)});
+  assert.equal(sent[1],sent[2]);
+  assert.doesNotMatch(sent[2],/stable-secret|unchanged/);
+  const delta=JSON.parse(sent[2].split('HOST_CONTEXT_DELTA:\n')[1]);
+  assert.equal(delta.context.systemInstruction,undefined);
+  assert.deepEqual(delta.systemSections,{user_rules:section('user_rules','new "文"')});
+  assert.equal(text('old').replace(section('user_rules','old'),()=>delta.systemSections.user_rules),next.systemInstruction.parts[0].text);
+  assert.equal(metrics.systemMode,'sections');
+  assert.ok(metrics.systemSavedBytes>1000);
+  assert.doesNotMatch(JSON.stringify(store.exportState()),/stable-secret|user_rules/);
+  const third=followedBy(next,result.response,'继续');
+  third.systemInstruction=sys(text('updated'));
+  await open(new ContinuationStore({snapshot:store.exportState()})).generate('a',third,scope);
+  assert.match(sent.at(-1),/stable-secret/);
+  await g.generate('b',third,scope);
+  assert.match(sent.at(-1),/stable-secret/);
+  third.systemInstruction=sys(text('new "文"','deny'));
+  await g.generate('a',third,scope);
+  assert.match(sent.at(-1),/stable-secret/);
+  assert.match(sent.at(-1),/deny/);
+});
+
+test('remove A, work on B, re-add verified A after restart and catch up only the missing messages', async t => {
+  const fs=await import('node:fs/promises'), os=await import('node:os'), path=await import('node:path');
+  const {createAccounts}=await import('../src/accounts.mjs');
+  const {createHost}=await import('../src/host.mjs');
+  const root=await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()),'bridge-recover-'));
+  const conversationId='11111111-1111-4111-8111-111111111111';
+  const options={conversationId,model:'gemini-neon',thinking:2};
+  const prompts=[];
+  let accounts,host,g,subject='A',reject=false;
+  const provider={async runTurn(id,request,delta,ctx){
+    const prompt=(ctx.wireMessages??request.messages)[0].content;
+    prompts.push({id,prompt,expected:ctx.continuation?.expectedConvId});
+    if(reject)throw Object.assign(Error('timeout'),{code:'NATIVE_TURN_TIMEOUT'});
+    return complete(undefined,{content:splitReply(prompt,'FINAL\nfinished-'+subject),
+      continuationHandle:{...sessionHandle(),conversationId:'remote-'+subject}});
+  }};
+  async function boot(){
+    accounts=await createAccounts({dataDir:root,fetchImpl:async()=>({ok:true,json:async()=>({
+      sub:subject,email:'same@example.test',email_verified:true})})});
+    host=await createHost({dataDir:root,accounts,nativeUrl:'https://daily-cloudcode-pa.googleapis.com',
+      rpc:{list:async()=>[],getStatus:async()=>1,setEndpoint:async()=>{}},
+      gemini:deps=>(g=createGemini({...deps,splitProtocol:true,provider}))});
+  }
+  t.after(async()=>{await host?.close();await fs.rm(root,{recursive:true,force:true});});
+  const add=async()=>accounts.importCredential({accessToken:subject,expiresInSeconds:3600});
+  await boot();
+  const a=await add(),scope={...options,accountId:a.id};
+  await host.select(scope);
+  let input=body();
+  const first=await g.generate(a.id,input,options);
+  input=followedBy(input,first.response,'second task');
+  const before=g.getMapping(scope);
+  await host.remove({accountId:a.id,keepMappings:true});
+  assert.equal((await host.state({conversationId})).mapping,null);
+  subject='B';
+  const b=await add();assert.notEqual(a.id,b.id);
+  await host.select({...options,accountId:b.id});
+  const second=await g.generate(b.id,input,options);
+  assert.equal(second.session.reason,'first_request');
+  input=followedBy(input,second.response,'继续');
+  await host.close();await boot();
+  subject='A';
+  const recovered=await add();
+  assert.equal(recovered.id,a.id);
+  const selected=await host.select(scope);
+  assert.equal(selected.mapping.syncedMessageCount,before.syncedMessageCount);
+  assert.equal(selected.mapping.geminiConversationId,'remote-A');
+  assert.equal(prompts.length,2);
+  const third=await g.generate(recovered.id,input,options);
+  assert.equal(third.session.reason,'account_catch_up');
+  assert.equal(prompts[2].expected,'remote-A');
+  assert.match(prompts[2].prompt,/finished-B/);
+  assert.doesNotMatch(prompts[2].prompt,/first task/);
+  const watermark=g.getMapping(scope).syncedMessageCount;
+  assert.ok(watermark>before.syncedMessageCount);
+  reject=true;
+  await assert.rejects(g.generate(recovered.id,followedBy(input,third.response),options));
+  assert.equal(prompts.length,4);
+  assert.equal(g.getMapping(scope).syncedMessageCount,watermark);
+  assert.equal(prompts[3].expected,'remote-A');
+  await host.remove({accountId:a.id,keepMappings:true});
+  await host.close();await boot();
+  assert.equal((await add()).id,a.id);
+  const blocked = await host.select(scope);
+  assert.equal(blocked.mapping.status,'blocked');
+  assert.equal(blocked.mapping.syncedMessageCount,watermark);
+  await assert.rejects(g.generate(a.id,followedBy(input,third.response),options),{code:'CONTEXT_SYNC_REQUIRED'});
+  assert.equal(prompts.length,4);
+  await host.remove({accountId:a.id,keepMappings:false});
+  assert.equal(g.getMapping(scope).syncedMessageCount,0);
+  assert.notEqual((await add()).id,a.id);
 });

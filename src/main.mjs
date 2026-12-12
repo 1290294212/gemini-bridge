@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { createAccounts } from './accounts.mjs';
 import { createGemini } from './gemini.mjs';
 import { createHost, fault, publicError } from './host.mjs';
+import { isAppData, listenForChecks, newPipe } from './route-gate.mjs';
 import { createAdmin } from './admin.mjs';
 
 /** Import-safe entry point; test dependencies never contact a real language server. */
@@ -12,26 +13,31 @@ export async function startRuntime({ env = process.env, dependencies = {} } = {}
   const port = Number(env.ANTIGRAVITY_SIDECAR_WEB_PORT);
   if (!Number.isInteger(port) || port < 1 || port > 65535
     || !env.ANTIGRAVITY_EXECUTABLE_DATA_DIR) throw fault('ADMIN_CONFIG_INVALID', 503);
+  const dataDir = path.join(env.ANTIGRAVITY_EXECUTABLE_DATA_DIR, 'gemini-bridge-for-antigravity');
+  const routePipe = process.platform === 'win32' ? newPipe() : null;
   const host = await (dependencies.createHost ?? createHost)({
-    dataDir: path.join(env.ANTIGRAVITY_EXECUTABLE_DATA_DIR, 'gemini-bridge-for-antigravity'),
+    dataDir, routePipe,
     accounts: dependencies.createAccounts ?? createAccounts,
-    gemini: dependencies.createGemini ?? createGemini,
+    gemini: dependencies.createGemini ?? (options => createGemini({ ...options, splitProtocol: true })),
     ...dependencies.hostOptions,
   });
-  let admin;
+  let admin, stopGate;
   try {
+    if (!dependencies.createHost && await isAppData(dataDir)) stopGate = await listenForChecks(host, undefined, routePipe);
     admin = await (dependencies.createAdmin ?? createAdmin)({
       host, token: env.ANTIGRAVITY_SIDECAR_UI_TOKEN, port,
       ...dependencies.adminOptions,
     });
-  } catch (error) { await host.close(); throw error; }
+  } catch (error) { await stopGate?.(); await host.close(); throw error; }
   let closePromise;
   return Object.freeze({
     host, admin,
     close() {
       // Host restores native routing before management/account resources disappear.
       closePromise ??= (async () => {
+        const stopped = stopGate?.();
         const result = await host.close();
+        await stopped;
         await admin.close();
         return result;
       })();
