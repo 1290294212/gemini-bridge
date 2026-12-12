@@ -1265,3 +1265,19 @@ test('restart retry rolls back when storage rejects the update', async t => {
   await assert.rejects(f.host.retry({conversationId:C1}),{code:'CONTINUATION_STORAGE_FAILED'});
   assert.equal(status,'blocked');
 });
+
+test('new conversation reports global blockers and unlocks on the next idle poll', async t => {
+  const f = await fixture(t);
+  f.list[1].status = 2;
+  const blocked = await f.host.state();
+  assert.equal(blocked.host.canSwitch, false);
+  assert.deepEqual(blocked.host.busySessions, [C2.slice(0, 8)]);
+  f.list[1].status = 1;
+  f.list[1].notFullyIdle = true;
+  assert.equal((await f.host.state()).host.status, 'busy');
+  f.list[1].notFullyIdle = false;
+  const idle = await f.host.state();
+  assert.equal(idle.host.canSwitch, true);
+  assert.equal(idle.host.busySessions, undefined);
+  assert.deepEqual(f.cancelCalls, []);
+});

@@ -752,3 +752,18 @@ test('receipt recovery remains available without volatile errors after restart',
   await page.get('retry').onclick();
   assert.equal(page.requests.filter(r=>r.route==='/api/mapping/check' && r.body.recover===true).length,1);
 });
+
+test('new chat identifies other sessions even in native mode and cannot cancel all', async () => {
+  for (const enabled of [false, true]) {
+    const p = await panel({ conversationId:null, enabled, host:{status:'busy',canSwitch:false,busySessions:['90f0524b']} });
+    assert.equal(p.get('busy-banner').hidden,false);
+    assert.match(p.get('busy-message').textContent,/90f0524b/);
+    assert.equal(p.get('cancel').hidden,true);
+    await p.get('cancel').onclick();
+    assert.ok(!p.requests.some(r=>r.route==='/api/cancel'));
+    p.state.host={status:'idle',canSwitch:true};
+    await [...p.timers.values()].find(t=>t.delay===3000).callback();
+    assert.equal(p.get('busy-banner').hidden,true);
+    assert.equal(p.get('mode-toggle').disabled,false);
+  }
+});

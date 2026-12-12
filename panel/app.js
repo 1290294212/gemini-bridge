@@ -456,10 +456,15 @@ function renderBanners() {
       : '';
     $('circuit-message').textContent = detail + guidance + errTime + cidNote + countNote;
   }
-  const showBusy = state.enabled && state.host.status !== 'idle';
+  const globalBusy = !conversationId && state.host.status === 'busy';
+  const showBusy = globalBusy || (state.enabled && state.host.status !== 'idle');
   $('busy-banner').hidden = !showBusy;
   if (showBusy) {
-    $('busy-message').textContent = state.host.status === 'busy'
+    $('busy-title').textContent = globalBusy ? '其他会话尚未结束' : '当前会话受锁';
+    const ids = state.host.busySessions?.join('、');
+    $('busy-message').textContent = globalBusy
+      ? `宿主报告会话${ids ? ' ' + ids : ''} 仍在运行或等待审批。请查看侧栏中带活动标记的对话，处理审批或结束回合后，配置会自动解锁。`
+      : state.host.status === 'busy'
       ? '当前回合仍在执行或等待审批，已锁定通道与配置切换。'
       : '暂时无法确认会话状态，已锁定通道与配置切换。';
   }
@@ -484,8 +489,8 @@ function renderButtons() {
     $('apply-selection').disabled = true;
   }
   $('add-account').disabled = working;
-  $('cancel').hidden = !state.enabled || state.host.status === 'idle';
-  $('cancel').disabled = working || !saved;
+  $('cancel').hidden = !conversationId || !state.enabled || state.host.status === 'idle';
+  $('cancel').disabled = !conversationId || working || !saved;
   const mapping = currentMapping();
   const showCheck = Boolean(mapping?.geminiConversationId || mapping?.canCheckContext);
   $('check-context').hidden = !showCheck;
@@ -546,7 +551,7 @@ function renderState() {
 
   $('host-status').textContent = ({
     idle: '会话空闲，可以切换',
-    busy: '回合执行中，配置已锁定',
+    busy: conversationId ? '回合执行中，配置已锁定' : '其他会话未结束，全局配置已锁定',
     unknown: '暂时无法确认会话状态',
   })[state.host.status] || '正在核对状态';
   $('host-dot').className = 'dot ' + (({ idle: 'ready', busy: 'busy' })[state.host.status] || '');
@@ -932,7 +937,10 @@ $('retry').onclick = () => {
   if (recoveryAction() !== 'retry') return;
   return action(() => api('/api/retry', { ...(conversationId ? { conversationId } : {}) }), '已允许重试，请在原聊天框继续发送消息。');
 };
-$('cancel').onclick = () => action(() => api('/api/cancel', { ...(conversationId ? { conversationId } : {}) }), '已请求取消当前回合。');
+$('cancel').onclick = () => {
+  if (!conversationId || $('cancel').disabled) return;
+  return action(() => api('/api/cancel', { conversationId }), '已请求取消当前回合。');
+};
 $('check-context').onclick = () => {
   const mapping = currentMapping();
   if (!canResetMapping() || !mapping?.canCheckContext) return;

@@ -408,8 +408,9 @@ export async function createHost({
         ...summary, conversationId: cidValue(summary.conversationId),
       }));
     }
+    const summaryBusy = summary => summary.notFullyIdle || [2, 3, 4].includes(summary.status);
     function summaryIdle(summary) {
-      if (summary.notFullyIdle || [2, 3, 4].includes(summary.status)) throw fault('HOST_BUSY', 409);
+      if (summaryBusy(summary)) throw fault('HOST_BUSY', 409);
       if (summary.status !== 1) throw fault('HOST_STATUS_UNKNOWN', 409);
     }
     async function allIdle(currentCid = null) {
@@ -452,15 +453,14 @@ export async function createHost({
       await allIdle();
     }
     async function globalStatus() {
-      if (active.size > 0) return 'busy';
+      const busy = ids => ({ status: 'busy', busySessions: ids.slice(0, 4).map(id => id.slice(0, 8)) });
+      if (active.size) return busy([...active.keys()]);
       try {
         const visible = await loadedSummaries();
-        for (const summary of visible) {
-          if (summary.notFullyIdle || [2, 3, 4].includes(summary.status)) return 'busy';
-          if (summary.status !== 1) return 'unknown';
-        }
-        return 'idle';
-      } catch { return 'unknown'; }
+        const blockers = visible.filter(summaryBusy).map(summary => summary.conversationId);
+        if (blockers.length) return busy(blockers);
+        return { status: visible.every(summary => summary.status === 1) ? 'idle' : 'unknown' };
+      } catch { return { status: 'unknown' }; }
     }
     function latestEntry(map, accountId, preferredCid) {
       const current = preferredCid && map.get(scope(accountId, preferredCid));
@@ -484,7 +484,7 @@ export async function createHost({
       ensureOpen();
       if (conversationId !== null) conversationId = cidValue(conversationId);
       await unlockLogins();
-      const current = conversationId ? await status(conversationId) : await globalStatus();
+      const current = conversationId ? { status: await status(conversationId) } : await globalStatus();
       const accountRows = (await accounts.list()).map(safeAccount), binding = defaultBinding;
       const mapping = binding && conversationId ? safeMapping({ ...binding, conversationId },
         gemini.getMapping?.({ accountId: binding.accountId, conversationId,
@@ -498,8 +498,8 @@ export async function createHost({
         request: request ? { status: 'running', startedAt: request.startedAt, model: request.binding.model }
           : { status: 'idle', startedAt: null, model: null },
         host: {
-          status: current,
-          canSwitch: current === 'idle' && active.size === 0
+          ...current,
+          canSwitch: current.status === 'idle' && active.size === 0
             && !locks.has(defaultBinding?.accountId),
           restoreStatus,
         },
