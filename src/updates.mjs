@@ -1,3 +1,4 @@
+import { outbound } from './outbound.mjs';
 import { pluginName, version } from './plugin-info.mjs';
 
 const repository = '1290294212/gemini-bridge-for-antigravity';
@@ -23,7 +24,7 @@ function isNewer(latest, installed) {
   return index < 0 ? installed !== current : after[index] > before[index];
 }
 
-export function createUpdateChecker({ fetchImpl = fetch, now = Date.now, installed = version } = {}) {
+export function createUpdateChecker({ fetchImpl = outbound.fetch, now = Date.now, installed = version } = {}) {
   async function checkPublicRelease() {
     const head = url => fetchImpl(url, { method: 'HEAD', redirect: 'manual', signal: AbortSignal.timeout(5000) });
     const response = await head(`${releases}/latest`);

@@ -102,6 +102,7 @@ async function panel(initialOverrides = {}) {
           holdQuota = false;
           return new Promise((_, reject) => { rejectQuota = reject; });
         }
+        if (route === '/api/network/check') return {ok:true,json:async()=>state.network ?? {}};
         if (route === '/api/updates/check') return {ok:true,json:async()=>state.update ?? {status:'current',latest:'1.4.8'}};
         if (route === '/api/state' && stateFails) throw Object.assign(new Error(), { code: 'HOST_RPC_FAILED' });
         if (route === '/api/state' && delayedState) {
@@ -958,4 +959,44 @@ test('re-added card refreshes independently of a previous authorization in fligh
   p.failOldQuota();await old;
   assert.equal(p.requests.filter(r=>r.route==='/api/account/quota').length,3);
   assert.equal(p.get('notice').dataset.tone,'info');
+});
+
+test('model metadata error explains empty generation log and clears on host recovery',async()=>{
+  const p=await panel({host:{status:'idle',canSwitch:true,route:'model_error',
+    modelIssue:{operation:'loadCodeAssist',reason:'HTTP 502',attempts:2,at:Date.now()}}});
+  assert.match(p.get('takeover-text').textContent,/模型加载失败/);
+  assert.match(p.get('mode-help').textContent,/HTTP 502/);
+  assert.match(p.get('model-issue').textContent,/loadCodeAssist/);
+  assert.equal(p.get('model-issue').hidden,false);
+  assert.equal(p.get('request-empty').hidden,false);
+  assert.equal(p.get('renew-route').disabled,false);
+  p.state.host.modelIssue=null;p.state.host.route='observed';
+  await [...p.timers.values()].find(t=>t.delay===3000).callback();
+  assert.equal(p.get('model-issue').hidden,true);
+  assert.match(p.get('takeover-text').textContent,/近期收到/);
+  assert.ok(!p.requests.some(r=>['/api/retry','/api/mapping/initialize'].includes(r.route)));
+});
+
+test('pending list is not presented as ready and a paused route remains visible during a model error',async()=>{
+  const p=await panel({host:{status:'idle',canSwitch:true,route:'observed',catalogReady:false}});
+  assert.match(p.get('takeover-text').textContent,/等待模型列表/);
+  p.state.host.modelIssue={operation:'fetchAvailableModels',reason:'timeout',attempts:2,at:Date.now()};
+  p.state.host.route='failed';
+  await [...p.timers.values()].find(t=>t.delay===3000).callback();
+  assert.match(p.get('mode-help').textContent,/暂停/);
+  assert.match(p.get('mode-help').textContent,/超时/);
+  assert.match(p.get('model-issue').textContent,/fetchAvailableModels/);
+});
+
+test('network dialog labels each endpoint and avoids claiming TUN or disclosing proxy details',async()=>{
+  const page=await panel({network:{mode:'mixed',rows:[
+    {url:'https://daily-cloudcode-pa.googleapis.com/',status:'good',mode:'system',ms:83},
+    {url:'https://robinfrontend-pa.googleapis.com/',status:'slow',mode:'direct',ms:325},
+  ]}});
+  assert.equal(page.get('network-mode').textContent,'按地址分流');
+  const [models,chat]=page.get('network-rows').children;
+  assert.match(models.children[0].children[0].textContent,/宿主模型/);
+  assert.match(chat.children[0].children[0].textContent,/Gemini/);
+  assert.match(models.children[0].children[2].textContent,/系统代理/);
+  assert.match(chat.children[0].children[2].textContent,/系统路由/);
 });

@@ -531,6 +531,15 @@ function renderButtons() {
   renderEditor();
 }
 
+function modelLoadHint(issue) {
+  const stage = issue.operation === 'loadCodeAssist' ? '宿主初始化' : '模型列表';
+  const reason = ({proxy_lookup:'系统代理查询失败',unsupported_proxy:'代理方式暂不支持',network:'网络连接失败', timeout:'连接超时', invalid_response:'响应无效或列表为空',
+    too_large:'响应过大'})[issue.reason] || issue.reason;
+  const hint = ['HTTP 401','HTTP 403'].includes(issue.reason) ? '请检查 Antigravity 登录和模型权限。'
+    : issue.reason === 'HTTP 429' ? '请稍后再试。' : '请检查网络，空闲时可重新连接接管通道。';
+  return stage + '失败（' + reason + '）。' + hint + '无需初始化上下文。';
+}
+
 function renderState() {
   const saved = activeBinding();
   if (state.enabled || saved || !state.accounts.some(account => account.status === 'ready')) {
@@ -542,9 +551,15 @@ function renderState() {
   $('channel-card').classList.toggle('is-enabled', !!state.enabled);
   $('channel-card').classList.toggle('is-pending', isPending);
 
+  const issue = state.enabled && state.host.modelIssue;
+  $('model-issue').hidden = !issue;
+  $('model-issue').textContent = issue
+    ? '宿主模型加载失败 · ' + issue.operation + ' · ' + issue.reason + ' · ' + issue.attempts + ' 次尝试 · ' + date(issue.at)
+      + '。发生在模型生成前，未进入插件的聊天不会出现在列表中。' : '';
   if (state.enabled) {
     $('mode-title').textContent = 'Gemini 全局接管';
     $('mode-help').textContent = !saved ? '请先选择可用账号并保存配置。'
+      : issue ? (['failed','paused','unconfirmed'].includes(state.host.route) ? '自动续接已暂停。' : '') + modelLoadHint(issue)
       : state.host.route === 'paused' ? '已收到迟到的宿主请求。自动续接仍暂停，空闲时重新连接可恢复。'
       : ['unconfirmed','failed'].includes(state.host.route)
       ? '未能确认宿主请求到达，可能使用原生额度。自动续接已暂停，请在空闲时重新连接。'
@@ -565,8 +580,11 @@ function renderState() {
   $('takeover-indicator').hidden = !showTakeover;
   if (showTakeover) {
     const route = state.host.route;
-    $('takeover-indicator').classList.toggle('uncertain', route !== 'observed');
-    $('takeover-text').textContent = ({
+    const loading = route === 'observed' && state.host.catalogReady === false;
+    $('takeover-indicator').classList.toggle('uncertain', route !== 'observed' || loading || !!issue);
+    $('takeover-indicator').classList.toggle('model-error', !!issue);
+    $('takeover-text').textContent = issue ? '接管待确认 · 模型加载失败'
+      : loading ? '通道已连接 · 等待模型列表' : ({
       observed: '接管已开启 · 近期收到宿主请求',
       paused: '近期收到请求 · 续接暂停',
       stale: '接管待确认 · 等待空闲续接',
@@ -926,6 +944,8 @@ async function load() {
       $('activity-origin').className = 'badge badge-warn';
       $('activity').textContent = '暂时无法确认当前请求状态。';
       $('takeover-indicator').classList.toggle('uncertain', true);
+      $('takeover-indicator').classList.toggle('model-error', false);
+      $('model-issue').hidden = true;
       $('takeover-text').textContent = '接管待确认 · 面板连接异常';
       $('host-status').textContent = '暂时无法确认会话状态';
       $('host-dot').className = 'dot';
@@ -1248,6 +1268,13 @@ const networkServices = {
   'https://oauth2.googleapis.com/token': 'Google OAuth',
   'https://accounts.google.com': 'Google 登录',
   'https://api.github.com': 'GitHub API',
+  'https://daily-cloudcode-pa.googleapis.com/': '宿主模型',
+  'https://cloudcode-pa.googleapis.com/': '宿主模型',
+  'https://robinfrontend-pa.googleapis.com/': 'Gemini 对话与额度',
+};
+const networkModes = {
+  direct:'系统路由', environment:'环境代理', system:'系统代理', mixed:'按地址分流',
+  unsupported:'代理暂不支持', unknown:'暂未识别',
 };
 const regionNames = new Intl.DisplayNames(['zh-CN'], { type: 'region' });
 let networkRequest;
@@ -1261,6 +1288,7 @@ function showNetwork(sample) {
     (Number.isFinite(primary.ms) ? ` · ${primary.ms} ms` : '') : '检测失败';
   $('network-identity').textContent = `${ip} · ${region}`;
   $('network-ip').textContent = ip;
+  $('network-mode').textContent = networkModes[sample.mode] || networkModes.unknown;
   $('network-region').textContent = region;
   $('network-rows').replaceChildren();
   for (const row of rows) {
@@ -1272,7 +1300,10 @@ function showNetwork(sample) {
     const url = document.createElement('small');
     url.textContent = row.url.replace(/^https:\/\//, '');
     url.title = row.url;
-    address.append(service, url);
+    const method = document.createElement('span');
+    method.className = 'network-via';
+    method.textContent = networkModes[row.mode] || networkModes.unknown;
+    address.append(service, url, method);
     const status = document.createElement('td');
     const badge = document.createElement('span');
     badge.className = 'network-badge';
@@ -1289,10 +1320,10 @@ function checkNetwork(force = false) {
   $('network-recheck').disabled = true;
   $('network-refresh').disabled = true;
   $('network-refresh').setAttribute('aria-busy', 'true');
-  $('network-caption').textContent = '正在检测四个端点…';
+  $('network-caption').textContent = '正在检测服务连接…';
   networkRequest = api('/api/network/check', { force }).then(sample => {
     showNetwork(sample);
-    $('network-caption').textContent = 'HTTPS 响应耗时 · 5 秒超时';
+    $('network-caption').textContent = 'HTTPS 耗时 · 不验证账号权限';
   }).catch(() => {
     showNetwork({});
     $('network-caption').textContent = '本次检测失败，请重试。';

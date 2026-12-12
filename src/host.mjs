@@ -1,3 +1,5 @@
+import { outbound } from './outbound.mjs';
+import { readMetadata, modelRead } from './host-metadata.mjs';
 import { routeMonitor, scheduleRouteCheck as schedule } from './route-monitor.mjs';
 import http from 'node:http';
 import fs from 'node:fs/promises';
@@ -36,6 +38,8 @@ export function publicError(error) {
       ? '上次请求结果无法确认。请在原会话的 Gemini Bridge 面板查看“初始化远端上下文”。确认后下次发送会全量同步，消耗较多额度。'
       : recovery === 'wait' ? '当前会话正在处理请求，请等待完成后查看 Gemini Bridge 面板。'
       : '上次请求失败，自动重试已暂停。请在 Gemini Bridge for Antigravity 面板点击“允许重试”，再回到对话框继续。',
+    PROXY_RESOLUTION_FAILED: '无法读取系统代理设置，请稍后重新检测网络。',
+    PROXY_UNSUPPORTED: '当前代理方式暂不支持，请查看网络连通性详情。',
     NATIVE_TURN_TIMEOUT: 'Gemini 请求超时，未收到完整回复。请在 Gemini Bridge for Antigravity 面板检查状态。',
     NATIVE_RATE_LIMITED: 'Gemini 当前限流，请稍后再试并查看账号额度。',
     NATIVE_QUOTA_EXHAUSTED: 'Gemini 账号当前额度不足，请查看窗口刷新时间。',
@@ -304,7 +308,7 @@ function cidValue(value) {
 /** Dependencies may be services or factories; factories run only after the owner lock. */
 export async function createHost({
   dataDir, accounts, gemini, models = MODELS, rpc = createRpc(), nativeUrl, routePipe,
-  fetchImpl = fetch, timeoutMs = 180000, reconnectMs = 0, now = Date.now, readParentCommand, scheduleRouteCheck = schedule,
+  fetchImpl = outbound.fetch, timeoutMs = 180000, reconnectMs = 0, now = Date.now, readParentCommand, scheduleRouteCheck = schedule,
 } = {}) {
   if (typeof dataDir !== 'string' || !accounts || !gemini) {
     throw fault('HOST_STORAGE_INVALID', 500);
@@ -335,6 +339,7 @@ export async function createHost({
     const locks = new Map(), loginAccounts = new Map();
     let defaultBinding = null, enabled = false, closing = false, closePromise;
     const monitor = routeMonitor(now);
+    const metadataRequests = new Set();
     let restoreStatus = 'pending', tail = Promise.resolve();
     const modelIds = new Set(models.map(model => model.id));
     function selection(input) {
@@ -504,6 +509,7 @@ export async function createHost({
           canSwitch: current.status === 'idle' && active.size === 0
             && !locks.has(defaultBinding?.accountId),
           restoreStatus, route: monitor.status(), routeLastSeen: monitor.lastSeen(),
+          modelIssue: monitor.modelIssue(), catalogReady: monitor.catalogReady(),
         },
         lastReply: replies.get(key) ?? null,
         lastError: errors.get(key) ?? null,
@@ -545,32 +551,31 @@ export async function createHost({
         if (req.method !== 'POST') throw fault('METHOD_NOT_ALLOWED', 405);
         const route = url.pathname.slice(capability.length).match(/^\/v1internal:([A-Za-z]+)$/)?.[1];
         if (!GENERATION_METHODS.has(route) && !METADATA_METHODS.has(route)) throw fault('NOT_FOUND', 404);
+        const finishRead = modelRead(route) ? monitor.beginRead(route) : null;
         const body = await readJson(req, 4 * 1024 * 1024);
         if (METADATA_METHODS.has(route)) {
-          monitor.observe();
           const headers = {};
           for (const name of ['authorization', 'content-type', 'x-goog-api-client', 'x-goog-user-project', 'user-agent']) {
             if (typeof req.headers[name] === 'string') headers[name] = req.headers[name];
           }
-          let response;
+          const controller = new AbortController();
+          const cancel = () => controller.abort();
+          metadataRequests.add(controller);
+          res.once('close', cancel);
           try {
-            response = await fetchImpl(nativeUrl + '/v1internal:' + route + url.search, {
-              method: 'POST', headers, body: JSON.stringify(body), redirect: 'error',
-              signal: AbortSignal.timeout(20000),
-            });
-          } catch { throw fault('BACKEND_FAILED', 502); }
-          const chunks = [];
-          let size = 0;
-          for await (const chunk of response.body ?? []) {
-            size += chunk.length;
-            if (size > 4 * 1024 * 1024) throw fault('BACKEND_FAILED', 502);
-            chunks.push(chunk);
+            assertConnected();
+            const result = await readMetadata({ fetchImpl, route, headers, body,
+              url: nativeUrl + '/v1internal:' + route + url.search, signal: controller.signal });
+            assertConnected();
+            controller.signal.throwIfAborted();
+            finishRead?.(result);
+            if (!result.bytes) throw fault('BACKEND_FAILED', 502);
+            res.writeHead(result.status, { 'content-type': result.contentType, 'cache-control': 'no-store' });
+            res.end(result.bytes);
+          } finally {
+            res.removeListener('close', cancel);
+            metadataRequests.delete(controller);
           }
-          res.writeHead(response.status, {
-            'content-type': response.headers.get('content-type') ?? 'application/json',
-            'cache-control': 'no-store',
-          });
-          res.end(Buffer.concat(chunks));
           return;
         }
         cid = cidValue(body.request?.labels?.cascade_id);
@@ -808,7 +813,10 @@ export async function createHost({
         else monitor.stop();
         throw error;
       }
-      if (!next) monitor.stop();
+      if (!next) {
+        monitor.stop();
+        for (const request of metadataRequests) request.abort();
+      }
     }
     async function renewalPreflight(cid = null) {
       if (!defaultBinding) throw fault('BINDING_REQUIRED', 409);
@@ -833,7 +841,7 @@ export async function createHost({
     });
 
     return Object.freeze({
-      proxyUrl, state,
+      proxyUrl, state, nativeUrl,
       async preflight({conversationId,invocationNum,live=()=>true}) {
         const id = cidValue(conversationId);
         if (!Number.isSafeInteger(invocationNum) || invocationNum < 0) return false;
@@ -848,10 +856,10 @@ export async function createHost({
             while (!closing && live() && Date.now() < deadline) {
               const status = monitor.status();
               if (status === 'observed') return true;
-              if (status !== 'pending') return false;
+              if (status !== 'pending' && status !== 'model_error') return false;
               await new Promise(resolve => setTimeout(resolve, 50));
             }
-            if (ownsRenewal && monitor.status() === 'pending') monitor.fail();
+            if (ownsRenewal && ['pending', 'model_error'].includes(monitor.status())) monitor.fail();
             return false;
           };
           // An idle renewal may already be awaiting its first metadata request.
@@ -1109,6 +1117,7 @@ export async function createHost({
         if (closePromise) return closePromise;
         closing = true;
         stopChecks();
+        for (const request of metadataRequests) request.abort();
         for (const item of active.values()) if (item.contextCheck) item.controller.abort();
         gemini.revokePendingContinuations?.();
         closePromise = (async () => {

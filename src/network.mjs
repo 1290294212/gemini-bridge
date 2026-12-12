@@ -1,8 +1,8 @@
 import { isIP } from 'node:net';
-import { fetchWithProxy } from '../vendor/gemini-app2api/src/gateway/outbound-proxy.mjs';
+import { outbound } from './outbound.mjs';
 
 // The first endpoint is the one used by native OAuth refresh.
-const endpoints = Object.freeze([
+const services = Object.freeze([
   'https://www.googleapis.com/oauth2/v4/token',
   'https://oauth2.googleapis.com/token',
   'https://accounts.google.com',
@@ -10,7 +10,9 @@ const endpoints = Object.freeze([
 ]);
 const trace = 'https://www.cloudflare.com/cdn-cgi/trace';
 
-export function createNetworkCheck({ fetchImpl = fetchWithProxy, clock = () => performance.now() } = {}) {
+export function createNetworkCheck({ routes = outbound, fetchImpl = routes.fetch,
+  nativeUrl = 'https://daily-cloudcode-pa.googleapis.com', clock = () => performance.now() } = {}) {
+  const endpoints = [...services, nativeUrl + '/', 'https://robinfrontend-pa.googleapis.com/'];
   let pending, cached, sampledAt = -Infinity;
   async function probe(url) {
     const signal = AbortSignal.timeout(5000), start = clock();
@@ -36,9 +38,13 @@ export function createNetworkCheck({ fetchImpl = fetchWithProxy, clock = () => p
   return function check({ force = false } = {}) {
     if (pending) return pending;
     if (!force && cached && clock() - sampledAt < 60000) return Promise.resolve(cached);
-    pending = Promise.all([location(), Promise.all(endpoints.map(probe))]).then(([identity, rows]) => {
+    if (force) routes.refresh();
+    pending = Promise.all([location(), Promise.all(endpoints.map(probe)), routes.describe([...endpoints, trace])])
+      .then(([identity, rows, modes]) => {
       sampledAt = clock();
-      cached = { ip: identity.ip ?? null, region: identity.region ?? null, rows };
+      const mode = new Set(modes).size === 1 ? modes[0] : 'mixed';
+      cached = { ip: identity.ip ?? null, region: identity.region ?? null, mode,
+        rows: rows.map((row, i) => ({ ...row, mode: modes[i] })) };
       return cached;
     }).finally(() => { pending = null; });
     return pending;

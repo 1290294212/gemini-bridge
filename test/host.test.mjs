@@ -1304,7 +1304,7 @@ test('successful replies stay with their conversation and clear only its reminde
 test('route renewal uses idle checks and fresh traffic, never sends a model request',async t=>{
   let time=1000,tick;
   const f=await fixture(t,{host:{now:()=>time, scheduleRouteCheck:fn=>{tick=fn;return ()=>{};},
-    fetchImpl:async()=>new Response('{}')}});
+    fetchImpl:async()=>Response.json({models:{fixture:{displayName:'Fixture'}}})}});
   await f.select();
   const state=async()=> (await f.host.state()).host.route;
   await f.host.mode({enabled:true});
@@ -1390,7 +1390,7 @@ test('route monitor skips in-flight work, stops on close, and cannot reactivate 
 test('traffic during the idle check suppresses a redundant switch and concurrent timers coalesce',async t=>{
   let time=0,tick,release,entered,checks=0;
   const ready=new Promise(r=>entered=r);
-  const f=await fixture(t,{host:{now:()=>time,scheduleRouteCheck:fn=>{tick=fn;return ()=>{};},fetchImpl:async()=>new Response('{}')}});
+  const f=await fixture(t,{host:{now:()=>time,scheduleRouteCheck:fn=>{tick=fn;return ()=>{};},fetchImpl:async()=>Response.json({models:{fixture:{displayName:'Fixture'}}})}});
   await f.select();await f.host.mode({enabled:true});await f.post({},'loadCodeAssist');
   f.rpc.list=async()=>{checks++;entered();await new Promise(r=>release=r);return f.list;};
   time=130000;
@@ -1417,7 +1417,7 @@ test('a concurrent close during idle validation never re-enables a retiring prox
 test('unavailable host status stops background reconnect and does not trigger chat, retries or mapping resets',async t=>{
   let time=0,tick,clears=0;
   const f=await fixture(t,{gemini:{clearContinuations(){clears++;}},host:{
-    now:()=>time,scheduleRouteCheck:fn=>{tick=fn;return ()=>{};},fetchImpl:async()=>new Response('{}')}});
+    now:()=>time,scheduleRouteCheck:fn=>{tick=fn;return ()=>{};},fetchImpl:async()=>Response.json({models:{fixture:{displayName:'Fixture'}}})}});
   await f.select();await f.host.mode({enabled:true});await f.post({},'fetchAvailableModels');
   time=130000;f.statuses.set(C2,0);
   await tick();f.statuses.set(C2,1);await tick();
@@ -1428,7 +1428,7 @@ test('unavailable host status stops background reconnect and does not trigger ch
 });
 
 test('preflight waits for actual local traffic, skips native mode and never sends a prompt',async t=>{
-  const f=await fixture(t,{host:{fetchImpl:async()=>new Response('{}')}});
+  const f=await fixture(t,{host:{fetchImpl:async()=>Response.json({models:{fixture:{displayName:'Fixture'}}})}});
   const start=()=>f.host.preflight({conversationId:C1,invocationNum:0});
   assert.equal(await start(),true);
   await f.select();await f.host.mode({enabled:true});
@@ -1476,7 +1476,7 @@ test('a preflight setter error pauses further automatic changes until manual ren
 
 test('stale tool preflight waits for fresh traffic, skips other busy sessions and never replays work',async t=>{
   let time=0;
-  const f=await fixture(t,{host:{now:()=>time,fetchImpl:async()=>new Response('{}')}});
+  const f=await fixture(t,{host:{now:()=>time,fetchImpl:async()=>Response.json({models:{fixture:{displayName:'Fixture'}}})}});
   await f.select();await f.host.mode({enabled:true});
   await f.post({},'loadCodeAssist');
   f.rpc.setEndpoint=async url=>{f.routes.push(url);if(url===f.host.proxyUrl)setTimeout(()=>f.post({},'loadCodeAssist'),10);};
@@ -1584,7 +1584,7 @@ test('retiring an earlier verified identity merges missing sessions only and pur
 });
 
 test('tool preflight joins a pending check; a disconnected check never releases a generation', async t => {
-  const f = await fixture(t,{host:{fetchImpl:async()=>new Response('{}')}});
+  const f = await fixture(t,{host:{fetchImpl:async()=>Response.json({models:{fixture:{displayName:'Fixture'}}})}});
   await f.select();await f.host.mode({enabled:true});
   const check = (live) => f.host.preflight({conversationId:C1,invocationNum:1,live});
   const pending = check();
@@ -1613,7 +1613,7 @@ test('Windows per-run IPC details are private and disappear from host state on d
 
 test('stale continuation does not proceed when new traffic never arrives',async t=>{
   let time=0,live=true;
-  const f=await fixture(t,{host:{now:()=>time,fetchImpl:async()=>new Response('{}')}});
+  const f=await fixture(t,{host:{now:()=>time,fetchImpl:async()=>Response.json({models:{fixture:{displayName:'Fixture'}}})}});
   await f.select();await f.host.mode({enabled:true});await f.post({},'loadCodeAssist');
   time=140000;
   f.rpc.setEndpoint=async url=>{f.routes.push(url);live=false;};
@@ -1641,4 +1641,132 @@ test('a departing tool waiter does not invalidate an independent renewal or its 
     assert.equal((await f.host.state()).host.route,observed?'observed':'pending');
     assert.equal(f.routes.length,2);
   }
+});
+
+test('model bootstrap 502 retries once then reports unavailable until the relevant host operation recovers',async t=>{
+  let calls=0,failed=true;
+  const f=await fixture(t,{host:{fetchImpl:async url=>{
+    calls++;
+    if(failed && url.endsWith('loadCodeAssist')) return new Response('private failure',{status:502});
+    return Response.json({project:'fixture'});
+  }}});
+  await f.select();await f.host.mode({enabled:true});
+  const read=async()=>f.host.state({conversationId:C1});
+  const res=await f.post({},'loadCodeAssist');
+  assert.equal(res.status,502);assert.equal(calls,2);
+  const state=await read();
+  assert.equal(state.host.route,'model_error');
+  assert.equal(state.host.modelIssue.operation,'loadCodeAssist');
+  assert.equal(state.host.modelIssue.reason,'HTTP 502');
+  assert.equal(state.host.modelIssue.attempts,2);
+  assert.doesNotMatch(JSON.stringify(state),/private failure|NATIVE_SECRET/);
+  await f.post({},'fetchUserInfo');
+  assert.equal((await read()).host.route,'model_error');
+  failed=false;
+  await f.post({},'loadCodeAssist');
+  assert.equal((await read()).host.route,'observed');
+  assert.equal((await read()).host.modelIssue,null);
+  assert.equal(f.calls.length,0);
+  assert.deepEqual((await read()).requestLog,[]);
+  assert.equal((await read()).mapping?.syncVersion??0,0);
+});
+
+test('model list failure survives unrelated successes, empty lists and auth errors; valid refresh clears it',async t=>{
+  let calls=0,reply=()=>new Response('{}',{status:403});
+  const f=await fixture(t,{host:{fetchImpl:async url=>url.endsWith('fetchAvailableModels')?(calls++,reply()):Response.json({project:'test'})}});
+  await f.select();await f.host.mode({enabled:true});
+  const read=async()=>(await f.host.state()).host;
+  assert.equal((await f.post({},'fetchAvailableModels')).status,403);
+  assert.equal(calls,1);
+  await f.post({},'loadCodeAssist');
+  assert.equal((await read()).route,'model_error');
+  assert.equal((await read()).modelIssue.reason,'HTTP 403');
+  for (const bad of ['<html>login</html>','{"models":{}}','{"models":[]}', '{"error":"private"}']) {
+    reply=()=>new Response(bad);
+    assert.equal((await f.post({},'fetchAvailableModels')).status,502);
+    assert.equal((await read()).route,'model_error');
+  }
+  reply=()=>Response.json({models:{valid:{displayName:'Fixture'}}});
+  assert.equal((await f.post({},'fetchAvailableModels')).status,200);
+  assert.equal((await read()).route,'observed');
+  assert.equal((await read()).modelIssue,null);
+  assert.equal(f.calls.length,0);
+});
+
+test('transient model read recovers within the original request; non-model traffic never retries',async t=>{
+  let count=0;
+  const f=await fixture(t,{host:{fetchImpl:async url=>{
+    if(++count!==2)throw Error('private network failure');
+    return Response.json({availableModels:[{displayName:'fixture'}]});
+  }}});
+  await f.select();await f.host.mode({enabled:true});
+  assert.equal((await f.post({},'fetchAvailableModels')).status,200);
+  assert.equal(count,2);assert.equal((await f.host.state()).host.route,'observed');
+  assert.equal((await f.post({},'fetchUserInfo')).status,502);
+  assert.equal(count,3);
+  assert.equal(f.calls.length,0);
+});
+
+test('preflight cannot accept inbound model traffic before validation or accept a late response after reset',async t=>{
+  let release,entered;
+  const ready=new Promise(resolve=>entered=resolve);
+  const f=await fixture(t,{host:{fetchImpl:async()=>{entered();await new Promise(resolve=>release=resolve);return Response.json({project:'old'});}}});
+  await f.select();await f.host.mode({enabled:true});
+  const prior=f.post({},'loadCodeAssist');await ready;
+  assert.equal((await f.host.state()).host.route,'pending');
+  await f.host.mode({enabled:true,renew:true});
+  release();await prior;
+  assert.equal((await f.host.state()).host.route,'pending');
+  assert.equal(f.calls.length,0);
+});
+
+test('host timeout and stream interruption recover once without touching a completed mapping',async t=>{
+  const m=mappingFixture();m.seed();
+  const before=m.store.exportState();
+  let attempts=0;
+  const f=await fixture(t,{gemini:m.gemini,host:{fetchImpl:async()=>{
+    attempts++;
+    if(attempts<=2)throw new DOMException('private','TimeoutError');
+    if(attempts===3)return new Response(new ReadableStream({start(c){c.error(Error('lost'));}}));
+    return Response.json({models:[{displayName:'fixture'}]});
+  }}});
+  await f.select();await f.host.mode({enabled:true});
+  const first=await f.post({},'loadCodeAssist');
+  assert.equal(first.status,502);
+  assert.equal((await f.host.state()).host.modelIssue.reason,'timeout');
+  assert.equal((await f.post({},'fetchAvailableModels')).status,200);
+  const s=await f.host.state({conversationId:C1});
+  assert.equal(s.host.route,'observed');
+  assert.equal(s.host.catalogReady,true);
+  assert.equal(s.host.modelIssue,null);
+  assert.equal(s.requestLog.length,0);
+  assert.equal(attempts,4);
+  assert.deepEqual(m.store.exportState(),before);
+});
+
+test('disable cancels metadata backoff and leaves the next enable clean', async t=>{
+  let calls=0,seen;
+  const started=new Promise(r=>seen=r);
+  const f=await fixture(t,{host:{fetchImpl:async()=>{calls++;seen();return new Response('bad',{status:503});}}});
+  await f.select();await f.host.mode({enabled:true});
+  const p=f.post({},'loadCodeAssist');
+  await started;await f.host.mode({enabled:false});await p;
+  assert.equal(calls,1);
+  assert.equal((await f.host.state()).host.route,'off');
+  await f.host.mode({enabled:true});
+  assert.equal((await f.host.state()).host.modelIssue,null);
+});
+
+test('model reads do not retry 429 or share model lists between requests',async t=>{
+  let calls=0;
+  const f=await fixture(t,{host:{fetchImpl:async()=>{
+    if(++calls===1)return Response.json({models:{ok:{displayName:'fixture'}}});
+    return new Response('{}',{status:429});
+  }}});
+  await f.select();await f.host.mode({enabled:true});
+  await f.post({},'fetchAvailableModels');
+  const response=await f.post({},'fetchAvailableModels');
+  assert.equal(response.status,429);
+  assert.equal(calls,2);
+  assert.equal((await f.host.state()).host.modelIssue.reason,'HTTP 429');
 });

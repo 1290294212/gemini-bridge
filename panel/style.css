@@ -1630,6 +1630,16 @@ dialog::backdrop {
 .network-address dd { font: 600 17px/1.28 ui-monospace, monospace; letter-spacing: -.6px; }
 .network-place { text-align: right; max-width: 88px; }
 .network-place dd { font-size: 12px; font-weight: 600; }
+.network-method {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 0 18px 12px;
+  font-size: 11px;
+  color: var(--soft);
+}
+.network-method strong { color: var(--accent-fg); font-weight: 600; }
+.network-via { display: block; margin-top: 2px; color: var(--accent-fg); font-size: 10px; }
 .network-table { width: calc(100% - 36px); margin: 0 18px 4px; border-collapse: collapse; table-layout: fixed; }
 .network-table th { text-align: left; padding: 2px 0 7px; }
 .network-table td { padding: 9px 0; border-top: 1px solid var(--hairline); }
@@ -1649,6 +1659,17 @@ dialog::backdrop {
   color: var(--warn);
   background: color-mix(in srgb, var(--warn) 9%, transparent);
   border-color: color-mix(in srgb, var(--warn) 36%, var(--line));
+}
+.takeover-pill.model-error, #model-issue {
+  color: var(--danger);
+  background: color-mix(in srgb, currentColor 8%, transparent);
+  border: 1px solid color-mix(in srgb, currentColor 35%, transparent);
+}
+#model-issue {
+  padding: 7px 9px;
+  border-radius: var(--radius-inset);
+  font-size: 11px;
+  overflow-wrap: anywhere;
 }
 .uncertain .pulse-dot { background: currentColor; }
 .uncertain .pulse-dot::after { display: none; }

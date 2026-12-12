@@ -16,7 +16,7 @@
         <img class="mark" src="/logo.svg" alt="" width="26" height="26" aria-hidden="true">
         <div class="brand-title">
           <h1>Gemini Bridge for Antigravity</h1>
-          <button id="check-updates" class="badge version-tag" type="button" title="点击检测最新版本" aria-label="v2.0.0，点击检测最新版本"><span class="version-dot" aria-hidden="true"></span>v2.0.0</button>
+          <button id="check-updates" class="badge version-tag" type="button" title="点击检测最新版本" aria-label="v2.0.1，点击检测最新版本"><span class="version-dot" aria-hidden="true"></span>v2.0.1</button>
           <a id="download-update" hidden target="_blank" rel="noopener noreferrer">下载更新</a>
         </div>
       </div>
@@ -217,6 +217,7 @@
           <span class="request-state"><span id="request-spinner" class="request-spinner" aria-hidden="true" hidden></span><span id="activity-origin" class="badge">尚无请求</span></span>
         </div>
         <p id="activity" class="muted">开启后，继续在 Antigravity 原聊天框发送消息。</p>
+        <p id="model-issue" role="status" hidden></p>
         <div id="request-log" class="request-log" aria-label="逐次请求测量记录"></div>
         <div id="request-empty" class="request-empty" hidden>
           <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M4 14l3-8h10l3 8v4a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1z"/><path d="M4 14h5l1 2h4l1-2h5"/></svg>
@@ -326,6 +327,7 @@
       <div class="network-address"><dt>当前公网 IP</dt><dd id="network-ip">—</dd></div>
       <div class="network-place"><dt>归属地</dt><dd id="network-region">—</dd></div>
     </dl>
+    <div class="network-method"><span>当前网络方式</span><strong id="network-mode">检测中</strong></div>
     <table class="network-table"><thead><tr><th scope="col">检测端点</th><th scope="col">状态</th><th scope="col">延迟</th></tr></thead><tbody id="network-rows"></tbody></table>
     <footer class="network-footer"><span id="network-caption" role="status">正在检测…</span><button id="network-recheck" type="button">重新检测</button></footer>
   </dialog>

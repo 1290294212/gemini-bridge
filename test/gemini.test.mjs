@@ -2028,3 +2028,30 @@ test('remove A, work on B, re-add verified A after restart and catch up only the
   assert.equal(g.getMapping(scope).syncedMessageCount,0);
   assert.notEqual((await add()).id,a.id);
 });
+
+test('network policy resolves Gemini before generation and never retries or advances on route error',async()=>{
+  const origins=[];
+  const routes={async connector(url){origins.push(url);throw Object.assign(Error('offline'),{code:'PROXY_UNSUPPORTED'});}};
+  const gemini=createGemini({routes,stageContext:false,getAccessToken:async()=>{throw Error('must not start');}});
+  await assert.rejects(gemini.generate('test',body(),{conversationId:'network-check'}),e=>e.notSent===true);
+  assert.deepEqual(origins,['https://robinfrontend-pa.googleapis.com']);
+  assert.equal(gemini.getMapping({accountId:'test',conversationId:'network-check'}).syncVersion,0);
+});
+
+test('unavailable image upload route cannot block a conversation before any request was sent',async()=>{
+  for(const stageContext of [true,false]){
+    const input=body(),seen=[];
+    input.contents.at(-1).parts.push({inlineData:{mimeType:'image/png',data:'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='}});
+    const routes={async connector(url){
+      seen.push(url);
+      if(url.includes('push.clients6'))throw Object.assign(Error(),{code:'PROXY_UNSUPPORTED'});
+      return ()=>{throw Error('unexpected transport');};
+    }};
+    const g=createGemini({routes,stageContext,getAccessToken:async()=> 'mock'});
+    for(let i=0;i<2;i++){
+      await assert.rejects(g.generate('test',input,{conversationId:'upload'}),e=>e.notSent && e.code==='PROXY_UNSUPPORTED');
+      assert.equal(g.getMapping({accountId:'test',conversationId:'upload'}).status,'unmapped');
+    }
+    assert.equal(seen.filter(url=>url.includes('push.clients6')).length,2);
+  }
+});

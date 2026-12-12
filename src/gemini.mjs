@@ -1,7 +1,9 @@
 import { createRequire } from 'node:module';
 import { createHash, randomBytes } from 'node:crypto';
 import { NativeDirectProvider } from '../vendor/gemini-app2api/src/native-provider.mjs';
-import { openDirectTurn } from '../vendor/gemini-app2api/src/gateway/native-transport.mjs';
+import { outbound } from './outbound.mjs';
+import { uploadNativeImages } from '../vendor/gemini-app2api/src/gateway/image-upload.mjs';
+import { openDirectTurn, NATIVE_ORIGIN } from '../vendor/gemini-app2api/src/gateway/native-transport.mjs';
 import { MODEL_MODES, MODEL_SPECS, NATIVE_MODELS, PROMPT_MAX_BYTES, REASONING_EFFORT_LEVELS,
   BRIDGE_TEXT, CANONICAL_BUILT, normalizeChatRequest } from '../vendor/gemini-app2api/src/openai-contract.mjs';
 import { compileToolPolicy, validateToolCall, validateToolCompletion, parseBoundedJson, plainObject } from '../vendor/gemini-app2api/src/tool-protocol.mjs';
@@ -238,19 +240,37 @@ function verifiedResult(result, model, thinking) {
 
 /** One account, one selected model, one verified generation; no local executor. */
 export function createGemini({
-  getAccessToken, timeoutMs = 180000, provider, openTurn = openDirectTurn, uploadImages, downloadImages,
+  getAccessToken, timeoutMs = 180000, provider, openTurn = openDirectTurn, routes = outbound,
+  uploadImages, downloadImages,
   continuationStore = new ContinuationStore(), stageContext = true, splitProtocol = false,
 } = {}) {
   if (typeof getAccessToken !== 'function') throw new TypeError('getAccessToken(accountId) is required');
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600000) throw new TypeError('Invalid timeoutMs');
-  const direct = provider ?? new NativeDirectProvider({ getValidAccessToken: getAccessToken }, {
-    openTurn, timeoutMs, blobCache: null,
-    ...(uploadImages ? { uploadImages } : {}), ...(downloadImages ? { downloadImages } : {}),
-  });
-  if (typeof direct.runTurn !== 'function') throw new TypeError('provider.runTurn is required');
-  const wireTurn = (accountId, body, signal, options = {}) => direct.runTurn(accountId, body, () => {}, {
-    signal, timeoutMs, bridgeText: splitProtocol, outputMode: 'buffered', requireWireCompletion: true, captureContinuation: true, ...options,
-  });
+  if (provider && typeof provider.runTurn !== 'function') throw new TypeError('provider.runTurn is required');
+  // Capture a route for each actual destination before marking the request
+  // started. No connection is opened here. Historical images are not uploaded.
+  async function transport(signal, hasImages = false) {
+    if (provider) return provider;
+    const [connect, uploadConnect] = await Promise.all([
+      openTurn === openDirectTurn ? routes.connector(NATIVE_ORIGIN, signal) : undefined,
+      hasImages && !uploadImages ? routes.connector('https://push.clients6.google.com', signal) : undefined,
+    ]);
+    aborted(signal);
+    return new NativeDirectProvider({ getValidAccessToken: getAccessToken }, {
+      timeoutMs, blobCache: null, downloadImages,
+      openTurn: connect ? (token, options) => openDirectTurn(token, options, { connect }) : openTurn,
+      uploadImages: uploadConnect
+        ? (token, images, options) => uploadNativeImages(token, images, options, { connect: uploadConnect })
+        : uploadImages,
+    });
+  }
+  const wireTurn = async (accountId, body, signal, options = {}, prepared) => {
+    const client = prepared ?? await transport(signal);
+    return client.runTurn(accountId, body, () => {}, {
+      signal, timeoutMs, bridgeText: splitProtocol, outputMode: 'buffered', requireWireCompletion: true,
+      captureContinuation: true, ...options,
+    });
+  };
   const matchesRemote = (result, expected) => result.continuationHandle
     && (!expected || result.continuationHandle.conversationId === expected);
   async function verifyContext(scope, check, { model, level, signal, onRequestMetrics, recover }) {
@@ -369,6 +389,7 @@ export function createGemini({
             historyImages: imageInputs.length, newImages: imageInputs.length });
           await continuationStore.flush?.();
           aborted(signal);
+          const preSync = await transport(signal, imageInputs.length > 0);
           upstreamStarted = ticketStarted = true;
           const accepted = await wireTurn(accountId, { model, thinking_level: level, messages }, signal, {
             nativeDiagnostic: { event(name, data) {
@@ -383,7 +404,7 @@ export function createGemini({
                 firstResponse = true; report({ firstResponseMs: Math.round(performance.now() - startedAt) });
               }
             } },
-          });
+          }, preSync);
           verifiedResult(accepted, model, level);
           if (!matchesReceipt(accepted.content, receipt)) receiptFailed(report, 'value');
           if (!matchesRemote(accepted, ticket.continuation?.expectedConvId)
@@ -483,8 +504,9 @@ export function createGemini({
         });
         await continuationStore.flush?.();
         aborted(signal);
+        const generation = await transport(signal, actualImages.length > 0);
         upstreamStarted = ticketStarted = true;
-        result = await direct.runTurn(accountId, canonicalBody,
+        result = await generation.runTurn(accountId, canonicalBody,
           () => {}, { signal, timeoutMs, outputMode: 'buffered', requireWireCompletion: true,
             preNormalized: true, bridgeText: splitProtocol,
             ...(ticket ? { captureContinuation: true } : {}),

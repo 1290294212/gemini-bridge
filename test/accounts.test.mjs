@@ -648,3 +648,12 @@ test('ambiguous recovery markers never silently assign a new identity',async t=>
   await fs.writeFile(marker,saved);
   assert.equal((await h.accounts.importCredential(tokens())).id,a.id);
 });
+
+test('usage and subscription use separate HTTP/2 requests with the shared route policy',async t=>{
+  const seen=[];
+  const routes={connector:async origin=>{seen.push(origin);return ()=>{throw Error('fixture');}}};
+  const h=await fixture(t,{routes,fetchGoogleUsageInfo:undefined,fetchGoogleSubscription:undefined});
+  const a=await h.accounts.importCredential(tokens());
+  await h.accounts.refreshQuota(a.id);
+  assert.deepEqual(seen,Array(2).fill('https://robinfrontend-pa.googleapis.com'));
+});

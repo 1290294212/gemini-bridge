@@ -45,6 +45,8 @@ const errors = {
   NATIVE_QUOTA_EXHAUSTED: 'Gemini 当前额度不足，请查看额度或稍后重试。',
   NATIVE_QUOTA_INSUFFICIENT: 'Gemini 当前额度不足，请查看额度或稍后重试。',
   NATIVE_AUTH_REJECTED: 'Gemini 拒绝了当前账号授权，请检查账号状态。',
+  PROXY_RESOLUTION_FAILED: '无法读取系统代理设置，请稍后重新检测网络。',
+  PROXY_UNSUPPORTED: '当前代理方式暂不支持，请查看网络连通性详情。',
   NATIVE_TURN_TIMEOUT: 'Gemini 响应没有按时完整结束，本次未完成的输出不会执行。',
   NATIVE_TURN_ABORTED: '本次 Gemini 请求已取消。',
   INVALID_TOOL_JSON: '模型返回的 JSON 无法解析，本轮回复未交给宿主执行。',

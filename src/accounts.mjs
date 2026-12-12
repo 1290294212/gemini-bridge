@@ -11,10 +11,10 @@ import {
   startLoopbackLogin as nativeStartLogin, refreshNativeCredential as nativeRefresh,
 } from '../vendor/gemini-app2api/native-wire/oauth-loopback.mjs';
 import { DEFAULT_OAUTH_PROFILE } from '../vendor/gemini-app2api/src/gateway/oauth-client-defaults.mjs';
-import { fetchWithProxy } from '../vendor/gemini-app2api/src/gateway/outbound-proxy.mjs';
-import { fetchGoogleUsageInfo as nativeUsage } from '../vendor/gemini-app2api/src/gateway/quota-transport.mjs';
+import { outbound } from './outbound.mjs';
+import { fetchGoogleUsageInfo as nativeUsage, QUOTA_ORIGIN } from '../vendor/gemini-app2api/src/gateway/quota-transport.mjs';
 import { decodeUsageInfo, safeQuota, quotaFailureCode } from '../vendor/gemini-app2api/src/gateway/quota.mjs';
-import { fetchGoogleSubscription as nativeSubscription } from '../vendor/gemini-app2api/src/gateway/subscription-transport.mjs';
+import { fetchGoogleSubscription as nativeSubscription, SUBSCRIPTION_ORIGIN } from '../vendor/gemini-app2api/src/gateway/subscription-transport.mjs';
 import { decodeSubscription, safeSubscription, subscriptionFailureCode } from '../vendor/gemini-app2api/src/gateway/subscription.mjs';
 
 export const OAUTH_SCOPES = Object.freeze([
@@ -104,9 +104,14 @@ function freshness(value, now, { quota = false } = {}) {
  * Test dependencies replace network/clock primitives; defaults are vendored Google transports.
  */
 export async function createAccounts({
-  dataDir, now = Date.now, fetchImpl = fetchWithProxy,
+  dataDir, now = Date.now, routes = outbound, fetchImpl = routes.fetch,
   startLoopbackLogin = nativeStartLogin, refreshNativeCredential = nativeRefresh,
-  fetchGoogleUsageInfo = nativeUsage, fetchGoogleSubscription = nativeSubscription,
+  fetchGoogleUsageInfo = async (token, options) => nativeUsage(token, {
+    ...options, connect: await routes.connector(QUOTA_ORIGIN, options.signal),
+  }),
+  fetchGoogleSubscription = async (token, options) => nativeSubscription(token, {
+    ...options, connect: await routes.connector(SUBSCRIPTION_ORIGIN, options.signal),
+  }),
 } = {}) {
   const vault = await createVault({ dataDir }), slots = new Map(), logins = new Map();
   // Separate from credentials so older builds see only active accounts. An

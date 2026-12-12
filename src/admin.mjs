@@ -43,7 +43,7 @@ function allowedOrigin(origin, ownOrigin) {
 export async function createAdmin({
   host, token = process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN,
   port = 0, staticDir = fileURLToPath(new URL('../panel/', import.meta.url)),
-  preloadPath, checkUpdates = createUpdateChecker(), checkNetwork = createNetworkCheck(),
+  preloadPath, checkUpdates = createUpdateChecker(), checkNetwork = createNetworkCheck({ nativeUrl: host?.nativeUrl }),
 } = {}) {
   if (typeof token !== 'string' || !token.trim()) {
     throw fault('ADMIN_TOKEN_REQUIRED', 503);
