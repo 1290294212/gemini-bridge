@@ -23,11 +23,18 @@ export function publicError(error) {
   const status = code === 'INTERNAL_ERROR' ? 500
     : Number.isInteger(error?.status) && error.status >= 400 && error.status <= 599
       ? error.status : 400;
+  const recovery = code === 'BACKEND_RETRY_REQUIRED' && ['initialize', 'retry', 'wait', 'verify'].includes(error.recovery)
+    ? error.recovery : undefined;
   const messages = {
     HOST_BUSY: '宿主回合仍在执行，请等待完成或取消。',
     HOST_STATUS_UNKNOWN: '无法确认宿主空闲，请稍后重试。',
     BINDING_REQUIRED: '请先为当前会话选择账号和模型。',
-    BACKEND_RETRY_REQUIRED: '上次请求失败，自动重试已暂停。请在 Gemini Bridge for Antigravity 面板点击“允许重试”，再回到对话框继续。',
+    BACKEND_RETRY_REQUIRED: recovery === 'verify'
+      ? '自动重试已暂停。请在原会话的 Gemini Bridge 面板点击“校验并允许重试”，通过后核对已完成的操作再继续。'
+      : recovery === 'initialize'
+      ? '上次请求结果无法确认。请在原会话的 Gemini Bridge 面板查看“初始化远端上下文”。确认后下次发送会全量同步，消耗较多额度。'
+      : recovery === 'wait' ? '当前会话正在处理请求，请等待完成后查看 Gemini Bridge 面板。'
+      : '上次请求失败，自动重试已暂停。请在 Gemini Bridge for Antigravity 面板点击“允许重试”，再回到对话框继续。',
     NATIVE_TURN_TIMEOUT: 'Gemini 请求超时，未收到完整回复。请在 Gemini Bridge for Antigravity 面板检查状态。',
     NATIVE_RATE_LIMITED: 'Gemini 当前限流，请稍后再试并查看账号额度。',
     NATIVE_QUOTA_EXHAUSTED: 'Gemini 账号当前额度不足，请查看窗口刷新时间。',
@@ -55,6 +62,7 @@ export function publicError(error) {
   return {
     status,
     body: { error: { code, message: messages[code] ?? '操作未完成，请检查状态后重试。',
+      ...(recovery ? { recovery } : {}),
       ...(causeCode ? { causeCode } : {}),
       ...(toolProtocolReason ? { toolProtocolReason } : {}) } },
   };
@@ -464,6 +472,14 @@ export async function createHost({
       }
       return latest;
     }
+    function recoveryFor(binding, conversationId) {
+      const mapping = gemini.getMapping?.({ ...binding, conversationId });
+      if (mapping?.status === 'busy') return 'wait';
+      if (mapping?.status === 'blocked' && mapping.blockedReason === 'request_failed'
+        && mapping.canCheckContext && mapping.contextCheckKind === 'receipt'
+        && mapping.geminiConversationId && !mapping.initializePending) return 'verify';
+      return mapping?.status === 'blocked' && mapping.canRetry !== true ? 'initialize' : 'retry';
+    }
     async function state({ conversationId = null } = {}) {
       ensureOpen();
       if (conversationId !== null) conversationId = cidValue(conversationId);
@@ -488,7 +504,11 @@ export async function createHost({
           restoreStatus,
         },
         lastReply: latestEntry(replies, binding?.accountId, conversationId),
-        lastError: latestEntry(errors, binding?.accountId, conversationId),
+        lastError: mapping?.blockedReason === 'request_failed' ? errors.get(scope(binding.accountId, conversationId)) ?? null
+          : latestEntry(errors, binding?.accountId, conversationId),
+        recovery: binding && conversationId && !mapping?.initializePending
+          && (circuits.has(scope(binding.accountId, conversationId)) || mapping?.blockedReason === 'request_failed')
+          ? recoveryFor(binding, conversationId) : null,
         circuitCount: [...circuits.values()].filter(entry => entry.accountId === binding?.accountId).length,
         requestLog: binding && conversationId
           ? requestLog.list({ accountId: binding.accountId, conversationId }) : [],
@@ -592,6 +612,7 @@ export async function createHost({
           }
           requestId = requestLog.start({ ...binding, conversationId: cid, hostBytes: Buffer.byteLength(JSON.stringify(body.request)) });
           if (circuits.has(scopeKey)) throw Object.assign(fault('BACKEND_RETRY_REQUIRED', 409), {
+            recovery: recoveryFor(binding, cid),
             causeCode: errors.get(scopeKey)?.code,
             toolProtocolReason: errors.get(scopeKey)?.toolProtocolReason,
           });
@@ -712,6 +733,8 @@ export async function createHost({
         if (!['mapped', 'blocked'].includes(mapping?.status)) throw fault('MAPPING_NOT_FOUND', 409);
         if (mapping.geminiConversationId !== geminiConversationId) throw fault('MAPPING_CHANGED', 409);
         if (operation === 'check') {
+          const recover = input.recover === true;
+          if (recover && recoveryFor(expected, conversationId) !== 'verify') throw fault('MAPPING_CHANGED', 409);
           if (mapping.canCheckContext !== true || typeof gemini.checkContext !== 'function') {
             throw fault('CONTEXT_CHECK_UNAVAILABLE', 409);
           }
@@ -719,8 +742,17 @@ export async function createHost({
           const controller = new AbortController();
           active.set(conversationId, { controller, binding: defaultBinding, contextCheck: true, startedAt: new Date(now()).toISOString() });
           try {
-            await gemini.checkContext({ ...query, signal: controller.signal,
+            await gemini.checkContext({ ...query, ...(recover ? { recover: true } : {}), signal: controller.signal,
               onRequestMetrics: metrics => requestLog.update(requestId, metrics) });
+            if (recover) {
+              ensureOpen();
+              const restored = gemini.getMapping(query);
+              if (restored.status !== 'mapped' || restored.geminiConversationId !== geminiConversationId)
+                throw fault('CONTEXT_SYNC_REQUIRED', 409);
+              const key = scope(expected.accountId, conversationId);
+              circuits.delete(key);
+              errors.delete(key);
+            }
             requestLog.finish(requestId, { status: 'succeeded', toolCalls: 0 });
           } catch (error) {
             requestLog.finish(requestId, { status: 'failed', code: error?.code, causeCode: error?.causeCode });
@@ -859,21 +891,22 @@ export async function createHost({
             }
           }
           for (const id of checkIds) await idle(id);
-          if (defaultBinding) {
-            gemini.retryContinuations?.({ accountId: defaultBinding.accountId,
-              ...(conversationId ? { conversationId } : {}) });
-            await gemini.flushContinuations?.();
-            if (conversationId) {
-              const mapping = gemini.getMapping?.({ ...defaultBinding, conversationId });
-              if (mapping?.status === 'blocked' && !mapping.canAutoCheckContext) {
-                throw fault('CONTEXT_SYNC_REQUIRED', 409);
-              }
-            }
+          // Preflight every targeted conversation before changing any checkpoint or lock.
+          for (const id of checkIds) {
+            if (recoveryFor(defaultBinding, id) !== 'retry') throw fault('CONTEXT_SYNC_REQUIRED', 409);
           }
-          for (const entries of [circuits, errors]) {
-            for (const key of entries.keys()) {
-              if (conversationId ? key === scope(accountId, conversationId) : key.startsWith(`${accountId}/`)) entries.delete(key);
-            }
+          const undo = [];
+          try {
+            for (const id of checkIds) undo.push(gemini.retryContinuations?.({ accountId, conversationId: id }));
+            await gemini.flushContinuations?.();
+          } catch (error) {
+            for (const rollback of undo) if (typeof rollback === 'function') rollback();
+            throw error;
+          }
+          for (const id of checkIds) {
+            const key = scope(accountId, id);
+            circuits.delete(key);
+            errors.delete(key);
           }
         });
         return state({ conversationId });

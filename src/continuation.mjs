@@ -88,7 +88,7 @@ function deltaSafe(messages, toolCalls) {
 const media = value => value && typeof value === 'object' && (Object.hasOwn(value, 'fileData')
   || Object.hasOwn(value, 'inlineData') && !/^[a-f0-9]{64}$/.test(value.inlineData?.sha256 ?? '')
   || Object.values(value).some(media));
-const validHandle = handle => typeof handle?.conversationId === 'string' && handle.conversationId.length > 0
+export const validHandle = handle => typeof handle?.conversationId === 'string' && handle.conversationId.length > 0
   && handle.conversationId.length <= MAX_CONVERSATION_ID_LENGTH && Buffer.isBuffer(handle.bytes)
   && handle.bytes.length > 0 && handle.bytes.length <= MAX_CONTINUATION_BYTES;
 const fail = code => { throw Object.assign(new Error(code), { code, status: 409 }); };
@@ -100,6 +100,10 @@ const RECEIPT = /^[a-f0-9]{32}$/;
 const RECOVERABLE = new Set(['request_failed', 'interrupted', 'context_check_failed', 'history_changed']);
 const canCheckRemote = entry => Boolean(validHandle(entry?.handle)
   && (entry.status !== 'blocked' || RECOVERABLE.has(entry.blockedReason)));
+// An earlier receipt says nothing about the outcome of an interrupted generation.
+const canResumeCheckpoint = entry => validHandle(entry.handle) && entry.prefixLength > 0
+  && entry.prefixHashes.length > 0 && (entry.blockedReason === 'history_changed'
+    || (entry.blockedReason === 'request_failed' && !entry.receipt));
 const canContinue = entry => validHandle(entry.handle)
   && (entry.status === 'mapped' || entry.blockedReason === 'history_changed');
 const MAX_FIELDS = 128, MAX_TOOL_CALLS = 256, MAX_RECORD_BYTES = 96 * 1024;
@@ -178,9 +182,11 @@ function validateRecord(record) {
   const hasReceipt = plain(record) && Object.hasOwn(record, 'receipt');
   const hasSemantic = plain(record) && Object.hasOwn(record, 'semanticPrefixHash');
   const hasCatchUp = plain(record) && Object.hasOwn(record, 'catchUpPending');
+  const hasRecovery = plain(record) && Object.hasOwn(record, 'verifiedRecovery');
   const hasInitialization = plain(record) && Object.hasOwn(record, 'initializePending');
   if (!exactKeys(record, [...recordKeys, ...(hasReceipt ? ['receipt'] : []), ...(hasSemantic ? ['semanticPrefixHash'] : []),
-    ...(hasCatchUp ? ['catchUpPending'] : []), ...(hasInitialization ? ['initializePending'] : [])])
+    ...(hasCatchUp ? ['catchUpPending'] : []), ...(hasInitialization ? ['initializePending'] : []), ...(hasRecovery ? ['verifiedRecovery'] : [])])
+    || (hasRecovery && (record.verifiedRecovery !== true || !hasReceipt))
     || (hasCatchUp && (record.catchUpPending !== true || record.syncPending))
     || (hasInitialization && (record.initializePending !== true || record.syncPending))
     || (hasSemantic && (typeof record.semanticPrefixHash !== 'string' || !DIGEST.test(record.semanticPrefixHash)))
@@ -283,7 +289,7 @@ export class ContinuationStore {
     this.#checking.set(key, check);
     return check;
   }
-  finishContextCheck(scope, check, handle) {
+  finishContextCheck(scope, check, handle, recover = false) {
     const key = scopeKey(scope), entry = this.#entries.get(key);
     if (this.#checking.get(key) !== check) return false;
     this.#checking.delete(key);
@@ -291,7 +297,15 @@ export class ContinuationStore {
       || entry.handle?.conversationId !== check.expectedConvId || !entry.handle.bytes.equals(check.bytes)) return false;
     // Verify the diagnostic conversation without replacing the last
     // generation's handle or its recovery state with a check-only turn.
-    return validHandle(handle) && handle.conversationId === check.expectedConvId;
+    if (!validHandle(handle) || handle.conversationId !== check.expectedConvId) return false;
+    if (recover) {
+      if (!entry.receipt || entry.status !== 'blocked' || entry.blockedReason !== 'request_failed'
+        || entry.initializePending || !entry.prefixLength || !entry.prefixHashes.length) return false;
+      entry.status = 'mapped';
+      entry.verifiedRecovery = true;
+      entry.blockedReason = null;
+    }
+    return true;
   }
   begin({ accountId, conversationId, model, thinking, hostContext }) {
     const key = scopeKey({ accountId, conversationId });
@@ -335,6 +349,7 @@ export class ContinuationStore {
     if (mode === 'continued') {
       ticket.continuation = { expectedConvId: prior.handle.conversationId, bytes: Buffer.from(prior.handle.bytes) };
       ticket.hasHistoricalGap = historicalGap;
+      if (prior.verifiedRecovery) ticket.verifiedRecovery = true;
       ticket.stagedContext = Boolean(prior.receipt && prior.prefixLength === prior.progress.syncedMessageCount);
       ticket.deltaContext = {
         context: Object.fromEntries(Object.keys(context).filter(field => field === 'labels'
@@ -407,6 +422,7 @@ export class ContinuationStore {
     entry.semanticPrefixHash = semanticHistoryHash(staged ? pending.contents : [...pending.contents, assistant]);
     if (staged) entry.receipt = receipt;
     else if (ticket.mode !== 'continued') delete entry.receipt;
+    delete entry.verifiedRecovery;
     entry.toolCalls = calls; entry.status = 'mapped'; entry.blockedReason = null;
     return true;
   }
@@ -428,6 +444,7 @@ export class ContinuationStore {
       turns: entry?.turns ?? 0, expiresAt: null,
       ...(entry?.progress ?? this.#safeProgress(key)), syncPending: false,
       ...(entry?.initializePending ? { initializePending: true } : entry?.catchUpPending ? { catchUpPending: true } : {}),
+      ...(status === 'blocked' ? { canRetry: canResumeCheckpoint(entry) } : {}),
       blockedReason: status === 'blocked' ? entry.blockedReason : null, requiresSync: status === 'blocked',
       ...(canCheckContext ? {
         canCheckContext: true,
@@ -439,18 +456,23 @@ export class ContinuationStore {
   }
   revokePending() { for (const pending of [...this.#pending.values()]) this.abort(pending.ticket); }
   allowRetry({ accountId, conversationId } = {}) {
+    const changed = [];
     for (const [key, entry] of this.#entries) {
       if ((accountId !== undefined && entry.accountId !== accountId)
         || (conversationId !== undefined && entry.conversationId !== conversationId)) continue;
       if (this.#pending.has(key) || this.#checking.has(key)) fail('CONTINUATION_BUSY');
-      if (entry.status === 'blocked' && ['request_failed', 'history_changed'].includes(entry.blockedReason)
-        && !(entry.receipt && entry.blockedReason === 'request_failed')
-        && validHandle(entry.handle) && entry.prefixLength > 0 && entry.prefixHashes.length > 0) {
+      if (entry.status === 'blocked' && canResumeCheckpoint(entry)) {
         // Recheck the complete saved prefix and new tool results at the next send.
         // Explicit retry never advances the checkpoint or authorizes full context.
+        changed.push([entry, entry.blockedReason]);
         entry.status = 'mapped'; entry.blockedReason = null;
       }
     }
+    return () => {
+      for (const [entry, reason] of changed) {
+        entry.status = 'blocked'; entry.blockedReason = reason;
+      }
+    };
   }
   block({ accountId, conversationId } = {}, reason = 'request_failed') {
     if (!REASONS.has(reason)) throw new TypeError('Invalid continuation reason');

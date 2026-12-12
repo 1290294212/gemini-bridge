@@ -248,6 +248,8 @@ test('retry rejection retains the original safe failure code without leaking pro
   const retry=await f.post(f.envelope(C1)), body=await retry.json();
   assert.equal(retry.status,409);assert.equal(body.error.code,'BACKEND_RETRY_REQUIRED');
   assert.equal(body.error.causeCode,'NATIVE_TURN_TIMEOUT');
+  assert.equal(body.error.recovery,'retry');
+  assert.equal((await f.host.state({conversationId:C1})).recovery, body.error.recovery);
   assert.match(body.error.message,/Gemini Bridge/);assert.match(body.error.message,/允许重试/);
   assert.ok(!JSON.stringify(body).includes('SECRET'));assert.equal(count,1);
   assert.equal(publicError({code:'BACKEND_RETRY_REQUIRED',causeCode:'SECRET'}).body.error.causeCode,undefined);
@@ -1203,4 +1205,63 @@ test('real host queues the same incremental policy as direct send and never send
   assert.equal(reset.syncVersion, 2);
   await send();
   assert.equal(turns[5].options.continuation.expectedConvId, reset.geminiConversationId);
+});
+
+test('receipt failure has the same recovery in HTTP, state and retry enforcement', async t => {
+  let calls = 0;
+  const f = await fixture(t, { gemini: {
+    getMapping: () => ({ status: 'blocked', blockedReason: 'request_failed', contextCheckKind: 'receipt',
+      geminiConversationId: 'remote', canCheckContext: true, syncedMessageCount: 12 }),
+    async generate() { calls++; throw Object.assign(Error(), { code: 'INVALID_TOOL_JSON',
+      nativeEvidence: { toolProtocolReason: 'invalid_syntax' } }); },
+  } });
+  await f.select(); await f.host.mode({ enabled: true, conversationId: C1 });
+  assert.equal((await f.post(f.envelope(C1))).status, 502);
+  const response = await f.post(f.envelope(C1));
+  assert.equal(response.status, 409);
+  const { error } = await response.json();
+  assert.equal(error.causeCode, 'INVALID_TOOL_JSON');
+  assert.equal(error.toolProtocolReason, 'invalid_syntax');
+  assert.match(error.message, /校验并允许重试/);
+  assert.doesNotMatch(error.message, /初始化远端上下文/);
+  assert.equal(error.recovery, 'verify');
+  for (const input of [{conversationId:C1}, {}]) {
+    await assert.rejects(f.host.retry(input), {code:'CONTEXT_SYNC_REQUIRED'});
+  }
+  const state = await f.host.state({ conversationId: C1 });
+  assert.equal(state.recovery, error.recovery);
+  assert.equal(state.mapping.syncedMessageCount, 12);
+  assert.equal(state.circuitCount, 1);
+  assert.equal(calls, 1);
+});
+
+test('verified recovery releases only the requested circuit and rejects stale account selection', async t => {
+  const restored = new Set();
+  const f = await fixture(t, { gemini: {
+    getMapping: ({conversationId}) => ({ status: restored.has(conversationId) ? 'mapped' : 'blocked',
+      blockedReason:'request_failed', contextCheckKind:'receipt', geminiConversationId:conversationId, canCheckContext:true }),
+    async generate() { throw Object.assign(Error(), {code:'INVALID_TOOL_JSON'}); },
+    async checkContext({conversationId,recover}) { if (recover) restored.add(conversationId); },
+  } });
+  await f.select(); await f.host.mode({enabled:true,conversationId:C1});
+  for (const id of [C1,C2]) assert.equal((await f.post(f.envelope(id))).status,502);
+  const q={accountId:A,conversationId:C1,model,thinking:2,geminiConversationId:C1,recover:true};
+  await assert.rejects(f.host.checkContext({...q,accountId:B}),{code:'MAPPING_SELECTION_CHANGED'});
+  await assert.rejects(f.host.checkContext({...q,geminiConversationId:C2}),{code:'MAPPING_CHANGED'});
+  assert.equal((await f.host.checkContext({...q,recover:false})).circuitCount,2);
+  assert.equal((await f.host.checkContext(q)).circuitCount,1);
+  assert.equal((await f.post(f.envelope(C2))).status,409);
+  assert.deepEqual([...restored],[C1]);
+});
+
+test('restart retry rolls back when storage rejects the update', async t => {
+  let status='blocked';
+  const f=await fixture(t,{gemini:{
+    getMapping:()=>({status,blockedReason:'request_failed',canRetry:true,geminiConversationId:'r'}),
+    retryContinuations(){status='mapped';return ()=>{status='blocked';};},
+    async flushContinuations(){throw Object.assign(Error(),{code:'CONTINUATION_STORAGE_FAILED'});}
+  }});
+  await f.select();
+  await assert.rejects(f.host.retry({conversationId:C1}),{code:'CONTINUATION_STORAGE_FAILED'});
+  assert.equal(status,'blocked');
 });

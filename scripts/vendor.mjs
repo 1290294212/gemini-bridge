@@ -91,6 +91,11 @@ for (const [index, name] of ['gemini-app2api', 'antigravity-add-model'].entries(
         '      const committedOnFailure = committedOutput();',
       );
     }
+    if (name === 'gemini-app2api' && file === 'src/tool-protocol.mjs') {
+      content = content.replace('  let pos = 0, nodes = 0;', '')
+        .replace("  const bad = (reason = 'invalid_syntax')", "  let pos = 0, nodes = 0;\n  const bad = (reason = 'invalid_syntax')")
+        .replace('    error.toolProtocolReason = reason;', '    error.toolProtocolReason = reason;\n    error.jsonCursor = pos;');
+    }
     if (name === 'antigravity-add-model') {
       content = content.replace('require("electron-log")', 'require("../../electron-log.cjs")');
       if (file === 'dist/proxy/translators/openai.js') {

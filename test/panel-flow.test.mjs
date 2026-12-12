@@ -509,7 +509,7 @@ test('circuit banner and busy banner surface top-level retry and cancel controls
   assert.match(errorPage.get('circuit-message').textContent, /模型/);
   assert.match(errorPage.get('circuit-message').textContent, /11111111/);
 
-  const ownError = await panel({ lastError: { code: 'MODEL_DOWNGRADE_REJECTED', conversationId: 'conversation-fixture' } });
+  const ownError = await panel({ recovery: 'retry', lastError: { code: 'MODEL_DOWNGRADE_REJECTED', conversationId: 'conversation-fixture' } });
   assert.equal(ownError.get('retry').hidden, false);
 
   const busyPage = await panel({ host: { status: 'busy', canSwitch: false } });
@@ -728,4 +728,27 @@ test('poll failures stay on the channel card and clear on recovery', async () =>
   page.failState(false);
   await poll();
   assert.equal(page.get('connection-error').hidden, true);
+});
+
+test('receipt failure banner opens scoped initialization confirmation without replay', async () => {
+  const page = await panel({ recovery: 'initialize', lastError: { code: 'INVALID_TOOL_JSON', conversationId: 'conversation-fixture' },
+    mapping: { ...mapped(), status: 'blocked', blockedReason: 'request_failed', contextCheckKind: 'receipt', canCheckContext: true } });
+  assert.equal(page.get('retry').hidden, true);
+  assert.equal(page.get('recover-context').hidden, false);
+  assert.match(page.get('circuit-message').textContent, /全量/);
+  await page.get('recover-context').onclick();
+  assert.equal(page.get('initialize-context-dialog').open, true);
+  assert.ok(!page.requests.some(r => r.route === '/api/mapping/initialize'));
+  await page.get('confirm-initialize-context').onclick();
+  assert.equal(page.requests.filter(r => r.route === '/api/mapping/initialize' && r.body.confirmed).length, 1);
+  assert.ok(!page.requests.some(r => r.route === '/api/retry'));
+});
+
+test('receipt recovery remains available without volatile errors after restart', async () => {
+  const page = await panel({ recovery:'verify', lastError:null, mapping:{ ...mapped(), status:'blocked',
+    blockedReason:'request_failed', canCheckContext:true, contextCheckKind:'receipt' } });
+  assert.equal(page.get('circuit-banner').hidden,false);
+  assert.equal(page.get('retry').textContent,'校验并允许重试');
+  await page.get('retry').onclick();
+  assert.equal(page.requests.filter(r=>r.route==='/api/mapping/check' && r.body.recover===true).length,1);
 });

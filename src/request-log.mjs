@@ -75,6 +75,10 @@ const metricValidators = {
   syncVersion: value => bounded(value, MAX_COUNT),
   code: value => typeof value === 'string' && value.length <= 80 && PUBLIC_CODES.has(value),
   causeCode: value => typeof value === 'string' && value.length <= 80 && PUBLIC_CODES.has(value),
+  jsonRepair: oneOf(['attempted', 'succeeded']),
+  jsonCursor: value => bounded(value, MAX_BYTES),
+  jsonPayloadBytes: value => bounded(value, MAX_BYTES),
+  jsonFraming: oneOf(['fenced', 'unframed']),
   toolProtocolReason: oneOf(TOOL_JSON_REASONS),
 };
 

@@ -40,14 +40,16 @@ const HEX4_RE = /[0-9a-fA-F]{4}/y;
 /** Bounded JSON parser: rejects duplicate keys, non-finite numbers and deep or
  * oversized trees, rather than silently overwriting ambiguous arguments. */
 export function parseBoundedJson(text, { status = 400 } = {}) {
+  let pos = 0, nodes = 0;
   const bad = (reason = 'invalid_syntax') => {
     const error = protocolError('INVALID_TOOL_JSON', status);
     error.toolProtocolReason = reason;
+    error.jsonCursor = pos;
     throw error;
   };
   if (typeof text !== 'string') bad('invalid_syntax');
   if (Buffer.byteLength(text) > TOOL_LIMITS.bytes) bad('limit_exceeded');
-  let pos = 0, nodes = 0;
+
   const ws = () => {
     while (pos < text.length) {
       const code = text.charCodeAt(pos);

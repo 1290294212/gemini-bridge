@@ -286,3 +286,14 @@ test('never coerces identity evidence objects or executes attribution getters', 
   assert.equal(touches, 0);
   assert.ok(!JSON.stringify(record).includes('private'));
 });
+
+test('JSON failure diagnostics retain only bounded cursor, framing and size', () => {
+  const log = new RequestLog(), id = start(log);
+  log.update(id, { jsonCursor: 0, jsonPayloadBytes: 15, jsonFraming: 'unframed', raw: 'private-text' });
+  log.update(id, { jsonCursor: -1, jsonPayloadBytes: Infinity, jsonFraming: 'private-text' });
+  const [entry] = log.list(scope);
+  assert.equal(entry.jsonCursor, 0);
+  assert.equal(entry.jsonPayloadBytes, 15);
+  assert.equal(entry.jsonFraming, 'unframed');
+  assert.ok(!JSON.stringify(entry).includes('private-text'));
+});
